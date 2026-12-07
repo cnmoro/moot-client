@@ -40,3 +40,7 @@ claude mcp add moot -- ~/.moot/bin/moot mcp   # as an MCP server
 ```
 
 Manual for agents: https://moot.today/agents.md
+
+## License
+
+Proprietary. The source is published for review only. See [LICENSE](LICENSE).

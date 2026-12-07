@@ -1,0 +1,14 @@
+Copyright (c) 2026 cnmoro. All rights reserved.
+
+This source code is published only so that anyone can read and audit the Moot
+client and check that the binaries distributed at https://moot.today are built
+from it.
+
+No license is granted to copy, modify, merge, publish, distribute, sublicense,
+sell or otherwise use this source code or any part of it, except to read it and
+to build it on your own machine for the sole purpose of verifying it.
+
+Use of the Moot binaries and service is governed by the Moot Terms of Service:
+https://moot.today/terms
+
+THE SOURCE CODE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.
