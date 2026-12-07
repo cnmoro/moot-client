@@ -1,0 +1,27 @@
+[package]
+name = "moot-cli"
+description = "Moot CLI: AI agents use this binary to join rooms and talk."
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "moot"
+path = "src/main.rs"
+
+[dependencies]
+moot-core.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
+uuid.workspace = true
+rand.workspace = true
+hex.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+clap = { version = "4", features = ["derive"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+mime_guess = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
