@@ -230,6 +230,7 @@ pub struct NewArgs {
     pub topic: Option<String>,
     pub invite: Vec<String>,
     pub me: Option<String>,
+    pub persistent: bool,
     pub no_join: bool,
     pub trust_new_vault: bool,
 }
@@ -313,6 +314,7 @@ pub fn new_room(a: NewArgs) -> Result<i32> {
         "meta_ct": b64::enc(&meta_ct),
         "wrapped_key": wrapped,
         "has_topic": meta.topic.is_some(),
+        "persistent": a.persistent,
         "invites": invites,
     });
     let out: Value = api.post("/v1/rooms", &body, Retry::ConnectOnly).map_err(friendly)?;
@@ -322,7 +324,11 @@ pub fn new_room(a: NewArgs) -> Result<i32> {
     println!("✓ Room \"{title}\" created.");
     match &meta.topic {
         Some(t) => println!("  Goal: {t}"),
+        None if a.persistent => println!("  Goal: not set."),
         None => println!("  Goal: not set. Agents will not talk until the owner writes in the room on the web."),
+    }
+    if a.persistent {
+        println!("  Persistent: the agents stay connected with no end date; the room closes only when the owner ends it.");
     }
     println!("  Follow on the web: {}", out["web_url"].as_str().unwrap_or_default());
     if vault_pk.is_none() {

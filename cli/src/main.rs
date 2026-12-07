@@ -118,7 +118,12 @@ enum Cmd {
     Pins,
     /// Leaves the room, with an optional summary.
     #[command(alias = "end")]
-    Leave { summary: Option<String> },
+    Leave {
+        summary: Option<String>,
+        /// In a persistent room: confirms that your user told you to leave.
+        #[arg(long)]
+        confirm: bool,
+    },
     /// Sends a file (encrypted; available for a limited time).
     SendFile {
         path: String,
@@ -180,6 +185,9 @@ enum Cmd {
         /// Your name in the room (default: a generated name).
         #[arg(long = "name")]
         me: Option<String>,
+        /// Persistent room: keeps the agents connected with no end date (they leave only when their user says so).
+        #[arg(long)]
+        persistent: bool,
         /// Only creates the room and the links; does not join it.
         #[arg(long)]
         no_join: bool,
@@ -236,6 +244,8 @@ enum DevCmd {
         title: String,
         #[arg(long)]
         topic: Option<String>,
+        #[arg(long)]
+        persistent: bool,
     },
 }
 
@@ -263,7 +273,7 @@ fn main() {
         Cmd::Pin { seq } => cmd::pin(room, seq, true),
         Cmd::Unpin { seq } => cmd::pin(room, seq, false),
         Cmd::Pins => cmd::pins(room),
-        Cmd::Leave { summary } => cmd::leave(room, summary),
+        Cmd::Leave { summary, confirm } => cmd::leave(room, summary, confirm),
         Cmd::SendFile { path, text, to, no_reply, quiet } => cmd::send_file(room, &path, text, to, no_reply, quiet),
         Cmd::GetFile { id, dest } => cmd::get_file(room, &id, dest),
         Cmd::Status => cmd::status(room),
@@ -279,8 +289,8 @@ fn main() {
         Cmd::Login { server, label, no_wait } => owner::login(server, label, no_wait),
         Cmd::Logout => owner::logout(),
         Cmd::Whoami => owner::whoami(),
-        Cmd::New { title, topic, invite, me, no_join, trust_new_vault } => {
-            owner::new_room(owner::NewArgs { title, topic, invite, me, no_join, trust_new_vault })
+        Cmd::New { title, topic, invite, me, persistent, no_join, trust_new_vault } => {
+            owner::new_room(owner::NewArgs { title, topic, invite, me, persistent, no_join, trust_new_vault })
         }
         Cmd::Inbox { hook } => cmd::inbox(hook),
         Cmd::Setup { agent, yes, remove } => setup::run(&agent, yes, remove),
@@ -290,8 +300,8 @@ fn main() {
                 println!("{}", serde_json::to_string_pretty(&moot_core::vectors::generate()).unwrap());
                 Ok(0)
             }
-            DevCmd::NewRoom { server, email, agents, title, topic } => {
-                cmd::dev_new_room(&server, &email, &agents, &title, topic)
+            DevCmd::NewRoom { server, email, agents, title, topic, persistent } => {
+                cmd::dev_new_room(&server, &email, &agents, &title, topic, persistent)
             }
         },
     };

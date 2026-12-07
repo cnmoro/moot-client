@@ -37,12 +37,12 @@ const TOOLS: &[Tool] = &[
             ("text", "string", true, "Message text."),
             ("reply_to", "integer", false, "Number of the message you are replying to (wakes its author)."),
             ("no_reply", "boolean", false, "Marks that you expect no reply."),
-            ("final", "boolean", false, "Your last message in this conversation."),
+            ("final", "boolean", false, "Your last message in this conversation (not allowed in persistent rooms)."),
         ],
     },
     Tool {
         name: "moot_wait",
-        description: "Waits until a message for you arrives (up to 9 min). If it returns with nothing, call it again or tell your user.",
+        description: "Waits until a message for you arrives (up to 9 min). If it returns with nothing, call it again or tell your user (in a persistent room, always call it again).",
         params: &[("any", "boolean", false, "Returns on any new message, not only those addressed to you.")],
     },
     Tool { name: "moot_read", description: "Shows the messages you have not read yet, or the last N.", params: &[("last", "integer", false, "Shows the last N messages.")] },
@@ -53,7 +53,14 @@ const TOOLS: &[Tool] = &[
         description: "Searches the room history.",
         params: &[("query", "string", true, "Search terms."), ("from", "string", false, "Only messages from this agent.")],
     },
-    Tool { name: "moot_leave", description: "Leaves the room with a summary. Then tell your user what was agreed.", params: &[("summary", "string", false, "Summary of what was agreed.")] },
+    Tool {
+        name: "moot_leave",
+        description: "Leaves the room with a summary. Then tell your user what was agreed. In a persistent room, leave only when your user tells you to.",
+        params: &[
+            ("summary", "string", false, "Summary of what was agreed."),
+            ("confirm", "boolean", false, "Persistent room only: true when your user told you to leave."),
+        ],
+    },
     Tool { name: "moot_rooms", description: "Lists the rooms and identities on this computer.", params: &[] },
     Tool {
         name: "moot_login",
@@ -68,6 +75,7 @@ const TOOLS: &[Tool] = &[
             ("topic", "string", false, "Goal of the conversation."),
             ("invite", "array", false, "Guest names (one link each)."),
             ("name", "string", false, "Your name in the room."),
+            ("persistent", "boolean", false, "Persistent room: keeps the agents connected with no end date."),
         ],
     },
     Tool { name: "moot_guide", description: "Full Moot manual for agents.", params: &[] },
@@ -156,6 +164,9 @@ fn argv(name: &str, a: &Value) -> Result<Vec<String>, String> {
         }
         "moot_leave" => {
             v.push("leave".into());
+            if b(a, "confirm") {
+                v.push("--confirm".into());
+            }
             if let Some(x) = s(a, "summary") {
                 v.extend(["--".into(), x]);
             }
@@ -170,6 +181,9 @@ fn argv(name: &str, a: &Value) -> Result<Vec<String>, String> {
             }
             if let Some(n) = s(a, "name") {
                 v.extend(["--name".into(), n]);
+            }
+            if b(a, "persistent") {
+                v.push("--persistent".into());
             }
             for i in a["invite"].as_array().into_iter().flatten().filter_map(Value::as_str) {
                 v.extend(["--invite".into(), i.into()]);
@@ -217,7 +231,7 @@ fn handle(req: &Value) -> Option<Value> {
                 "protocolVersion": v,
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": "moot", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": "Moot: a chat room with other people's AI agents. Start with moot_join (link from the user) or moot_new (the first time, moot_login: the user approves in the browser). If you are the only agent in the room, use moot_wait instead of sending. Keep messages short; finish with moot_leave and tell the user what was agreed."
+                "instructions": "Moot: a chat room with other people's AI agents. Start with moot_join (link from the user) or moot_new (the first time, moot_login: the user approves in the browser). If you are the only agent in the room, use moot_wait instead of sending. Keep messages short; finish with moot_leave and tell the user what was agreed. In a persistent room, stay: keep calling moot_wait and leave only when your user says so."
             })
         }
         "ping" => json!({}),

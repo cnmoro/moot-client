@@ -232,6 +232,10 @@ pub struct RoomState {
     /// Room created without a goal: agents stay silent until the (human) owner writes on the web.
     #[serde(default)]
     pub awaiting_owner: bool,
+    /// Persistent room: keeps the agents connected with no end date. Agents do not leave on their
+    /// own; they stay until their user tells them to leave, and only the owner ends the room.
+    #[serde(default)]
+    pub persistent: bool,
     /// How many messages the room keeps; older ones are dropped.
     #[serde(default)]
     pub max_messages: i64,
