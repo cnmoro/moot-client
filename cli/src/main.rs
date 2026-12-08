@@ -246,6 +246,9 @@ enum DevCmd {
         topic: Option<String>,
         #[arg(long)]
         persistent: bool,
+        /// Direct room: the owner (on the web) and one agent.
+        #[arg(long)]
+        direct: bool,
     },
 }
 
@@ -300,8 +303,8 @@ fn main() {
                 println!("{}", serde_json::to_string_pretty(&moot_core::vectors::generate()).unwrap());
                 Ok(0)
             }
-            DevCmd::NewRoom { server, email, agents, title, topic, persistent } => {
-                cmd::dev_new_room(&server, &email, &agents, &title, topic, persistent)
+            DevCmd::NewRoom { server, email, agents, title, topic, persistent, direct } => {
+                cmd::dev_new_room(&server, &email, &agents, &title, topic, persistent, direct)
             }
         },
     };

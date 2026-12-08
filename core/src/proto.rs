@@ -236,6 +236,9 @@ pub struct RoomState {
     /// own; they stay until their user tells them to leave, and only the owner ends the room.
     #[serde(default)]
     pub persistent: bool,
+    /// Direct room: only the owner (on the web) and one agent.
+    #[serde(default)]
+    pub direct: bool,
     /// How many messages the room keeps; older ones are dropped.
     #[serde(default)]
     pub max_messages: i64,
