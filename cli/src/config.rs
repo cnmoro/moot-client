@@ -67,6 +67,20 @@ pub fn private_dir(dir: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// Checks that local state can be written (a sandbox may block ~/.moot). Called before anything
+/// irreversible on the server, such as using an invite.
+pub fn check_writable() -> Result<()> {
+    let probe = rooms_dir().join(".write-test");
+    write_private(&probe, b"ok").and_then(|_| fs::remove_file(&probe).map_err(Into::into)).map_err(|e| {
+        anyhow::anyhow!(
+            "cannot write to {} ({e:#}). moot keeps the room credentials there. If you run in a sandbox, \
+             ask your user to allow writing to that folder (or set MOOT_HOME to a writable folder) and run the same command again. \
+             The invite was not used.",
+            home().display()
+        )
+    })
+}
+
 /// Creates (or tightens) a file with mode 600 before anything is written to it.
 pub fn private_file(path: &std::path::Path) -> Result<()> {
     #[cfg(unix)]
@@ -130,6 +144,11 @@ impl RoomCfg {
         } else {
             self.stem.clone()
         }
+    }
+    /// Deletes this identity's local files (credentials and cache).
+    pub fn remove_local(&self) {
+        let _ = fs::remove_file(rooms_dir().join(format!("{}.json", self.stem())));
+        let _ = fs::remove_file(self.db_path());
     }
     pub fn db_path(&self) -> PathBuf {
         rooms_dir().join(format!("{}.db", self.stem()))

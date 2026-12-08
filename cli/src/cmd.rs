@@ -291,6 +291,7 @@ pub fn join(link: &str, name: Option<String>) -> Result<i32> {
             i += 1;
         }
     }
+    config::check_writable()?;
     let sk = SigningKey::generate();
     let profile = Profile { name: nm.clone(), role: info.role.clone(), signing_key: b64::enc(sk.public()), client: detect_client() };
     let profile_ct = key.seal_meta(meta_ctx::PROFILE, &room_id, &serde_json::to_vec(&profile)?);
@@ -317,12 +318,22 @@ pub fn join(link: &str, name: Option<String>) -> Result<i32> {
         left: false,
         stem: String::new(),
     };
-    cfg.save()?;
-    config::set_current(&room_id)?;
-    let store = Store::open(&cfg)?;
+    // Until the join message is posted, the server lets the same link be used again, so a failure
+    // here is recoverable by repeating the command.
+    // The local identity is removed again on failure, so the retry does not leave a dead one behind.
+    let finish = || -> Result<Store> {
+        cfg.save()?;
+        config::set_current(&room_id)?;
+        let store = Store::open(&cfg)?;
+        store.apply_state(&resp.room)?;
+        post_message(&store, &store.api(), kind::JOIN, 0, vec![], None, &Payload { name: Some(nm.clone()), ..Default::default() })?;
+        Ok(store)
+    };
+    let store = finish().map_err(|e| {
+        cfg.remove_local();
+        anyhow!("{e:#}\nThe join did not finish. Fix the problem and run the same join command again: the link still works.")
+    })?;
     let api = store.api();
-    store.apply_state(&resp.room)?;
-    post_message(&store, &api, kind::JOIN, 0, vec![], None, &Payload { name: Some(nm.clone()), ..Default::default() })?;
     let state = sync(&store, &api)?;
 
     println!("✓ You joined the room \"{}\" as @{} ({}).", store.title(), nm, role_label(&info.role));
