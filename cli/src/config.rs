@@ -101,7 +101,8 @@ pub fn write_private(path: &PathBuf, data: &[u8]) -> Result<()> {
     if let Some(dir) = path.parent() {
         private_dir(dir)?;
     }
-    let tmp = path.with_extension("tmp");
+    // Unique per file and process: x.json and x.watch would otherwise share x.tmp.
+    let tmp = PathBuf::from(format!("{}.{}.tmp", path.display(), std::process::id()));
     {
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
@@ -149,6 +150,12 @@ impl RoomCfg {
     pub fn remove_local(&self) {
         let _ = fs::remove_file(rooms_dir().join(format!("{}.json", self.stem())));
         let _ = fs::remove_file(self.db_path());
+        let _ = fs::remove_file(self.watch_path());
+        let _ = fs::remove_file(self.watch_path().with_extension("prompt.txt"));
+    }
+    /// Heartbeat of moot watch --exec for this identity: "pid unix_ms", refreshed while it runs.
+    pub fn watch_path(&self) -> PathBuf {
+        rooms_dir().join(format!("{}.watch", self.stem()))
     }
     pub fn db_path(&self) -> PathBuf {
         rooms_dir().join(format!("{}.db", self.stem()))

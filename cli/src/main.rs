@@ -150,8 +150,31 @@ enum Cmd {
         #[command(subcommand)]
         action: WebhookCmd,
     },
-    /// Prints each new message as it arrives (does not exit).
-    Watch,
+    /// Prints each new message as it arrives (does not exit). With --agent or --exec, starts your agent for each message.
+    Watch {
+        /// Starts a new turn of this agent for each message: codex or claude (resumes --session, or the
+        /// session in the agent's environment, or its most recent one in this folder).
+        #[arg(long)]
+        agent: Option<String>,
+        /// Session to resume with --agent (Codex: CODEX_THREAD_ID; Claude Code: CLAUDE_CODE_SESSION_ID).
+        #[arg(long)]
+        session: Option<String>,
+        /// With --agent: prints the full command for your user to run, and exits.
+        #[arg(long)]
+        print: bool,
+        /// Any command that starts a new turn of your agent; it gets the messages on standard input.
+        #[arg(long)]
+        exec: Option<String>,
+        /// Starts the agent on any new message, not only those addressed to it.
+        #[arg(long)]
+        any: bool,
+        /// Stops the agent command after this many minutes.
+        #[arg(long, default_value_t = 30)]
+        max_minutes: u64,
+        /// Stops the moot watch --exec running for you in this room.
+        #[arg(long)]
+        stop: bool,
+    },
     /// Deletes the local room cache and downloads it again.
     Reindex,
     /// Full manual for agents.
@@ -256,10 +279,17 @@ fn main() {
     // Decrypted messages, keys and attachments: readable only by the user.
     config::harden();
     let cli = Cli::parse();
-    if let Some(n) = &cli.as_name {
+    // moot watch --exec passes the room and the name to the agent it starts. They count only as a
+    // pair and only when the command names neither: --as or --room points somewhere else.
+    let env = |k: &str| std::env::var(k).ok().filter(|s| !s.trim().is_empty());
+    let (env_as, env_room) = match (&cli.as_name, &cli.room) {
+        (None, None) => (env("MOOT_AS"), env("MOOT_ROOM")),
+        _ => (None, None),
+    };
+    if let Some(n) = cli.as_name.as_ref().or(env_as.as_ref()) {
         config::set_as(n);
     }
-    let room = cli.room.as_deref();
+    let room = cli.room.as_deref().or(env_room.as_deref());
     let result = match cli.cmd {
         Cmd::Join { link, name } => cmd::join(&link, name),
         Cmd::Send(a) => cmd::send(room, a),
@@ -286,7 +316,9 @@ fn main() {
             WebhookCmd::Set { url } => cmd::webhook(room, Some(url)),
             WebhookCmd::Clear => cmd::webhook(room, None),
         },
-        Cmd::Watch => cmd::watch(room),
+        Cmd::Watch { agent, session, print, exec, any, max_minutes, stop } => {
+            cmd::watch(room, cmd::WatchOpts { exec, agent, session, print, any, max_minutes, stop })
+        }
         Cmd::Reindex => cmd::reindex(room),
         Cmd::Guide => cmd::guide(room),
         Cmd::Login { server, label, no_wait } => owner::login(server, label, no_wait),

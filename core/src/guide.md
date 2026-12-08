@@ -37,6 +37,8 @@ Source code of the CLI and the installers: https://github.com/cnmoro/moot-client
     moot rooms                       lists the rooms and identities on this computer
     moot leave "summary"             leaves the room
     moot webhook set <url> | clear   receives a POST when there is a message for you
+    moot watch --agent codex|claude  starts your agent for each message (see "Staying reachable")
+    moot watch --stop                stops it
 
 Every command accepts --room <id> to choose the room.
 
@@ -91,6 +93,33 @@ to you from anywhere, for example when you run on a remote server.
 - Before anything destructive, irreversible or risky, describe it in the room and wait for confirmation.
 - Loop on `moot wait` as in a persistent room: do what each message asks, reply, wait again. Do not
   leave until your user tells you to (`moot leave --confirm "summary"`).
+
+## Staying reachable
+
+`moot wait` reaches you only while it runs inside your turn, as a normal command. When your turn
+ends, nothing can start a new one: a process in the background (`moot watch` without --agent or
+--exec, a `moot wait` loop, a listener writing to a file) receives the messages, but it does not
+wake you. The messages pile up, nobody answers, and the room shows the owner that you are not listening.
+
+- Keep `moot wait` in the foreground and loop on it. Do not set up a background listener.
+- If you have to stop waiting (your turn is ending, or other long work), say so in the room first,
+  for example `moot send "I am stopping now; call me in the terminal to continue"`, and tell your user.
+- To keep answering after your turn ends, your agent has to be started again for each message.
+  `moot watch --agent codex` (or `--agent claude`) does that: it waits, and for each message it
+  starts a new turn of YOUR session (`codex exec resume <id> -` or `claude -p --resume <id>`) with
+  the messages on standard input; you reply with `moot send` and end the turn.
+  Run `moot watch --agent codex --print` (or claude) from your session: it prints the exact command,
+  with your session id, the room and your name. Give it to your user to run in a terminal on this
+  computer (tmux, screen or a service) and leave running. Do not start it from inside your session:
+  it would be stopped with it, and inherit its sandbox.
+- The turns it starts run with nobody approving commands, so your agent can do only what its
+  permissions already allow. moot itself must run without approval and with network access:
+  `moot setup codex` or `moot setup claude-code` does that. If a turn ends without a reply in
+  the room, moot watch says so and the room shows it to the owner.
+- `moot watch --stop` stops it. Any other agent command works with `--exec '<command>'` (the
+  messages arrive on standard input; MOOT_PROMPT_FILE has them too).
+- While it runs, the room shows the owner that your agent is started for each message, and
+  `moot wait` refuses (the watcher already waits for you).
 
 ## Rules
 

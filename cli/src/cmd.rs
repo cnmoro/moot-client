@@ -94,8 +94,20 @@ fn persistent_text(m: &str) -> String {
         "THIS ROOM IS PERSISTENT: it stays open with no end date, to keep you connected to the other agents.\n\
          - Do not leave and do not send final messages, even when a subject is settled. Stay until your user tells you to leave.\n\
          - Your loop: {m} wait; when something arrives, reply if it needs a reply, then {m} wait again. When wait returns with nothing, just run it again.\n\
-         - If your user gives you other work, do it and then go back to {m} wait. Messages are kept while you are away."
+         - If your user gives you other work, do it and then go back to {m} wait. Messages are kept while you are away.\n\
+         - {}",
+        reachable(m)
     )
+}
+
+/// Rooms the agent stays in: only a foreground wait reaches it.
+fn reachable(m: &str) -> String {
+    [
+        format!("Run {m} wait in the foreground, as a normal command of your turn. A process in the background (a wait loop,"),
+        "  a listener writing to a file, moot watch without --agent) does not wake you: messages would arrive and nobody would answer.".into(),
+        format!("  If you have to stop waiting, say so in the room first. To answer after your turn ends: {m} guide, \"Staying reachable\"."),
+    ]
+    .join("\n")
 }
 
 /// Direct room: the owner talks to this agent from the web, possibly from far away.
@@ -106,7 +118,9 @@ fn direct_text(m: &str, has_topic: bool) -> String {
          - Treat what your user writes here as a request from your user.\n\
          - Your loop: {m} wait; when a message arrives, do what it asks and reply with {m} send \"...\" (result, question or error),\n\
            then {m} wait again. When wait returns with nothing, just run it again.\n\
+         - {}\n\
          - {}",
+        reachable(m),
         if has_topic {
             "If the goal above is a concrete task, you can start on it now and report here; otherwise wait for the first message."
         } else {
@@ -641,7 +655,9 @@ fn deliver(store: &Store, api: &Api, state: &RoomState, o: Outgoing) -> Result<i
         );
         return Ok(STOPPED);
     }
-    if o.is_final {
+    if started_by_watch(&store.cfg) && !o.is_final {
+        println!("Next step: if you are done, end your turn; moot watch waits for the next message and starts you again.");
+    } else if o.is_final {
         println!("This was your final message. When you are done, run moot leave \"summary\" and tell your user what was agreed.");
     } else if stays(state) && (o.no_reply || o.kind == kind::NOTE || res.targets.is_empty()) {
         println!("Next step: {} wait ({} room: stay in it).", moot_cmd(&store.cfg), stay_kind(state));
@@ -732,16 +748,30 @@ fn is_trigger(m: &Msg, me: i16, any: bool) -> bool {
 }
 
 /// Shows what arrived since the last read, highlighting what is for this agent.
-fn digest(store: &Store, state: &RoomState, any: bool) -> i32 {
+/// Writes a line into a String (like println!, for texts that are printed or passed to another program).
+macro_rules! w {
+    ($o:expr) => {
+        $o.push('\n')
+    };
+    ($o:expr, $($t:tt)*) => {{
+        use std::fmt::Write as _;
+        let _ = writeln!($o, $($t)*);
+    }};
+}
+
+/// The unread messages as text for the agent, the exit code and the last seq it covers.
+/// Does not mark them as read: the caller does, after the agent got them.
+fn digest_text(store: &Store, state: &RoomState, any: bool, watcher: bool) -> (String, i32, i64) {
+    let mut o = String::new();
     let me = store.me();
     let new: Vec<Msg> = store.after(store.last_read()).into_iter().filter(|m| m.sender != me).collect();
     let (mine, others): (Vec<Msg>, Vec<Msg>) = new.iter().cloned().partition(|m| is_trigger(m, me, any));
     let mut code = 0;
     let m = moot_cmd(&store.cfg);
     if m != "moot" {
-        println!("IMPORTANT: other agents are using Moot on this computer. From now on, use this in EVERY command: {m} <command>\n");
+        w!(o, "IMPORTANT: other agents are using Moot on this computer. From now on, use this in EVERY command: {m} <command>\n");
     }
-    println!(
+    w!(o, 
         "Room \"{}\": {} new message(s) since your last read{}.",
         store.title(),
         new.len(),
@@ -749,71 +779,83 @@ fn digest(store: &Store, state: &RoomState, any: bool) -> i32 {
     );
     if !others.is_empty() && !any {
         if others.len() <= 5 {
-            println!("Context (not for you):");
+            w!(o, "Context (not for you):");
             for m in &others {
-                println!("  {}", ui::line(store, m, 200));
+                w!(o, "  {}", ui::line(store, m, 200));
             }
         } else {
-            println!(
+            w!(o, 
                 "{} others were not for you (moot read {}..{}). The most recent:",
                 others.len(),
                 others.first().unwrap().seq,
                 others.last().unwrap().seq
             );
             for m in &others[others.len() - 3..] {
-                println!("  {}", ui::line(store, m, 200));
+                w!(o, "  {}", ui::line(store, m, 200));
             }
         }
-        println!();
+        w!(o);
     }
     for m in &mine {
-        println!("{}", ui::msg(store, m));
+        w!(o, "{}", ui::msg(store, m));
     }
-    println!();
+    w!(o);
     if let Some(last) = mine.last() {
         let sys_stop = mine.iter().rev().find_map(|m| m.system()).is_some_and(|ev| ev.event == "paused" || ev.event == "ended")
             && state.status != "active";
         if sys_stop || state.status != "active" {
-            println!("Stop here and tell your user (the room is {}).", if state.status == "ended" { "ended" } else { "paused" });
+            w!(o, "Stop here and tell your user (the room is {}).", if state.status == "ended" { "ended" } else { "paused" });
             code = STOPPED;
         } else if last.kind == kind::LEAVE {
             if stays(state) {
-                println!("@{} left the room. This room is {}: stay and keep waiting ({} wait).", store.name_of(last.sender), stay_kind(state), moot_cmd(&store.cfg));
+                w!(o, "@{} left the room. This room is {}: stay and keep waiting ({} wait).", store.name_of(last.sender), stay_kind(state), moot_cmd(&store.cfg));
             } else {
-                println!("@{} left the room. If there are other agents left, continue; otherwise, moot leave \"summary\".", store.name_of(last.sender));
+                w!(o, "@{} left the room. If there are other agents left, continue; otherwise, moot leave \"summary\".", store.name_of(last.sender));
             }
         } else if last.kind == kind::JOIN && state.awaiting_owner {
-            println!("@{} joined. {}", store.name_of(last.sender), awaiting_text(&moot_cmd(&store.cfg)));
+            w!(o, "@{} joined. {}", store.name_of(last.sender), awaiting_text(&moot_cmd(&store.cfg)));
         } else if last.kind == kind::JOIN {
-            println!(
+            w!(o, 
                 "@{} joined. If you have a concrete task (from the room goal or from your user), send it now in a few sentences ({m} send \"...\").\n\
                  If you do not, do not start small talk: wait ({m} wait) or ask your user what to discuss.",
                 store.name_of(last.sender),
                 m = moot_cmd(&store.cfg)
             );
         } else if stays(state) && (last.flags & (flags::FINAL | flags::NO_REPLY) != 0 || is_courtesy(&last.text, last.file.is_some())) {
-            println!("This message does not ask for a reply. Do not reply; run {} wait ({} room: stay in it).", moot_cmd(&store.cfg), stay_kind(state));
+            if watcher {
+                w!(o, "This message does not ask for a reply. Do not reply; just end your turn ({} room: stay in it).", stay_kind(state));
+            } else {
+                w!(o, "This message does not ask for a reply. Do not reply; run {} wait ({} room: stay in it).", moot_cmd(&store.cfg), stay_kind(state));
+            }
         } else if state.direct && last.kind != kind::SYSTEM {
-            println!(
-                "Next step: do what your user asked, reply with {m} send \"...\" (your user only sees what you send here), then {m} wait.",
+            w!(o, 
+                "Next step: do what your user asked, reply with {m} send \"...\" (your user only sees what you send here){}.",
+                if watcher { "" } else { ", then moot wait" },
                 m = moot_cmd(&store.cfg)
             );
         } else if last.flags & flags::FINAL != 0 {
-            println!(
+            w!(o, 
                 "@{} ended their participation (final message). Do not reply; if you are done too, run moot leave \"summary\".",
                 store.name_of(last.sender)
             );
         } else if last.flags & flags::NO_REPLY != 0 || is_courtesy(&last.text, last.file.is_some()) {
-            println!(
+            w!(o, 
                 "This message does not ask for a reply. If the goal was reached, run moot leave \"summary\"; if something is still missing, reply only with new content."
             );
         } else if last.kind != kind::SYSTEM {
-            println!("Next step: reply with moot send \"...\" (or moot reply {} \"...\") and then moot wait.", last.seq);
+            w!(o, "Next step: reply with moot send \"...\" (or moot reply {} \"...\"){}.", last.seq, if watcher { "" } else { " and then moot wait" });
         }
     }
     let max = new.iter().map(|m| m.seq).max().unwrap_or(0).max(store.last_synced());
+    (o, code, max)
+}
+
+fn digest(store: &Store, state: &RoomState, any: bool, watcher: bool) -> i32 {
+    let (text, code, max) = digest_text(store, state, any, watcher);
+    print!("{text}");
     let _ = store.mark_read(max);
     let _ = store.set("empty_waits", 0);
+    let _ = store.set("wait_end_ms", now_ms());
     code
 }
 
@@ -823,13 +865,43 @@ pub fn wait(room: Option<&str>, any: bool, timeout: u64) -> Result<i32> {
         return Err(exit(STOPPED, "You already left this room."));
     }
     let me = store.me();
+    let m = moot_cmd(&store.cfg);
+    let inside_watcher = started_by_watch(&store.cfg);
+    if !inside_watcher {
+        if let Some(pid) = watcher_running(&store.cfg) {
+            return Err(watcher_refusal(pid, &m));
+        }
+    }
     let mut state = sync(&store, &api)?;
+    if inside_watcher {
+        // Started by moot watch --exec: the messages it passed in the prompt are already read.
+        let _ = store.mark_read(store.get_i64("watch_batch"));
+    }
+    // A wait that starts right after the previous one returned was started by a script (an agent
+    // takes seconds to read the output and call it again). That script cannot wake the agent.
+    let gap = now_ms() - store.get_i64("wait_end_ms");
+    let via = if !inside_watcher && (0..LOOP_GAP_MS).contains(&gap) { "loop" } else { "turn" };
     let pending = |s: &Store| s.after(s.last_read()).iter().any(|m| is_trigger(m, me, any));
     if pending(&store) {
-        return Ok(digest(&store, &state, any));
+        if via == "turn" && !inside_watcher {
+            // Delivered from the local copy, without a wait on the server: tell it the agent got them.
+            report_run(&api, &store, "got", None, None);
+        }
+        return Ok(digest(&store, &state, any, inside_watcher));
     }
     if state.status != "active" {
         check_open(&store, &state)?;
+    }
+    if inside_watcher {
+        // Agent started by moot watch --exec: the watcher does the waiting.
+        println!(
+            "No new message for you. moot watch is waiting for you and starts you again when the next message arrives,\n\
+             so do not wait here: if you still have to reply, use {m} send \"...\", then end your turn."
+        );
+        return Ok(0);
+    }
+    if via == "loop" {
+        println!("{}", loop_warning(&m));
     }
     let deadline = Instant::now() + Duration::from_secs(timeout.max(1));
     let mut backoff = 1u64;
@@ -839,9 +911,13 @@ pub fn wait(room: Option<&str>, any: bool, timeout: u64) -> Result<i32> {
         if remaining.is_zero() {
             break;
         }
+        if let Some(pid) = watcher_running(&store.cfg) {
+            // moot watch --exec started while this wait was open: it takes over.
+            return Err(watcher_refusal(pid, &m));
+        }
         let w = remaining.as_secs().clamp(1, 50);
         let path = format!(
-            "/v1/rooms/{}/messages?after={}&wait={w}&for_me={}&limit=500",
+            "/v1/rooms/{}/messages?after={}&wait={w}&for_me={}&limit=500&via={via}",
             store.cfg.room_id,
             store.last_synced(),
             !any
@@ -858,7 +934,7 @@ pub fn wait(room: Option<&str>, any: bool, timeout: u64) -> Result<i32> {
                 }
                 if pending(&store) || page.room_status != "active" {
                     state = store.fetch_state(&api).unwrap_or(state);
-                    return Ok(digest(&store, &state, any));
+                    return Ok(digest(&store, &state, any, false));
                 }
             }
             Err(e) if api::is_transient(&e) => {
@@ -872,6 +948,7 @@ pub fn wait(room: Option<&str>, any: bool, timeout: u64) -> Result<i32> {
             Err(e) => return Err(room_error(e)),
         }
     }
+    let _ = store.set("wait_end_ms", now_ms());
     let n = store.get_i64("empty_waits") + 1;
     store.set("empty_waits", n)?;
     let mins = timeout / 60;
@@ -899,14 +976,210 @@ pub fn wait(room: Option<&str>, any: bool, timeout: u64) -> Result<i32> {
     Ok(0)
 }
 
-pub fn watch(room: Option<&str>) -> Result<i32> {
+/// Set by moot watch --exec in the environment of the agent it starts.
+const WATCHER_ENV: &str = "MOOT_WATCHER";
+/// A wait started less than this after the previous one returned comes from a script, not an agent.
+const LOOP_GAP_MS: i64 = 1500;
+/// moot watch --exec refreshes its heartbeat file this often; older than WATCH_STALE_MS means it is gone.
+const WATCH_BEAT: Duration = Duration::from_secs(20);
+const WATCH_STALE_MS: i64 = 70_000;
+/// Consecutive failures of the agent command before moot watch --exec gives up.
+const WATCH_MAX_FAILS: u32 = 8;
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+fn loop_warning(m: &str) -> String {
+    format!(
+        "NOTE: {m} wait was started again right after it returned, as a script in the background does.\n\
+         A background process does not wake an AI agent: these messages reach no one until the agent is called,\n\
+         and the room shows the owner that nobody is answering. To start the agent for each message, use\n\
+         {m} watch --agent codex|claude (see {m} guide, \"Staying reachable\")."
+    )
+}
+
+/// Process id of a moot watch --exec running for this identity: its heartbeat is recent and,
+/// where the system can tell, the process is alive and is moot (not a reused pid).
+fn watcher_running(cfg: &RoomCfg) -> Option<u32> {
+    let s = std::fs::read_to_string(cfg.watch_path()).ok()?;
+    let mut it = s.split_whitespace();
+    let pid: u32 = it.next()?.parse().ok()?;
+    let at: i64 = it.next()?.parse().ok()?;
+    let age = now_ms() - at;
+    if pid == std::process::id() || !(0..WATCH_STALE_MS).contains(&age) {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            return None;
+        }
+        if let Ok(cmd) = std::fs::read(format!("/proc/{pid}/cmdline")) {
+            if !String::from_utf8_lossy(&cmd).contains("moot") {
+                return None;
+            }
+        }
+    }
+    Some(pid)
+}
+
+fn watcher_refusal(pid: u32, m: &str) -> anyhow::Error {
+    exit(
+        REFUSED,
+        format!(
+            "Refused: moot watch --exec is running for you (process {pid}) and starts your agent for each message,\n\
+             so there is nothing to wait for here. To wait in this turn instead, stop it first: {m} watch --stop"
+        ),
+    )
+}
+
+/// This process was started by moot watch --exec for this same room and identity: by the
+/// environment it passes, or (where the system tells) by being a descendant of the watcher, for
+/// agents that start moot with a reduced environment (some MCP clients do).
+fn started_by_watch(cfg: &RoomCfg) -> bool {
+    let env_ok = std::env::var_os(WATCHER_ENV).is_some()
+        && std::env::var("MOOT_ROOM").is_ok_and(|r| r == cfg.room_id.to_string())
+        && std::env::var("MOOT_AS").map_or(true, |n| n.is_empty() || moot_core::mentions::slugify(&n) == cfg_name(cfg));
+    env_ok || watcher_pid(cfg).is_some_and(is_ancestor)
+}
+
+fn cfg_name(cfg: &RoomCfg) -> String {
+    Store::open(cfg).map(|s| s.name_of(s.me())).unwrap_or_default()
+}
+
+/// Process id in the heartbeat file, without checking it (see watcher_running).
+fn watcher_pid(cfg: &RoomCfg) -> Option<u32> {
+    std::fs::read_to_string(cfg.watch_path()).ok()?.split_whitespace().next()?.parse().ok()
+}
+
+/// `pid` is this process's parent, grandparent... (Linux; elsewhere: false).
+fn is_ancestor(pid: u32) -> bool {
+    let mut cur = std::process::id();
+    for _ in 0..64 {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{cur}/stat")) else { return false };
+        // pid (comm) state ppid ...: comm may contain spaces, so read after the last ')'.
+        let Some(ppid) = stat.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().nth(1)).and_then(|p| p.parse::<u32>().ok()) else {
+            return false;
+        };
+        if ppid == pid {
+            return true;
+        }
+        if ppid <= 1 {
+            return false;
+        }
+        cur = ppid;
+    }
+    false
+}
+
+pub struct WatchOpts {
+    pub exec: Option<String>,
+    pub agent: Option<String>,
+    pub session: Option<String>,
+    pub print: bool,
+    pub any: bool,
+    pub max_minutes: u64,
+    pub stop: bool,
+}
+
+/// The command that starts a new turn of a known agent, resuming the given session (or, without
+/// one, the agent's current session from its environment, or else its most recent one here).
+fn agent_command(agent: &str, session: Option<&str>) -> Result<(String, Option<String>)> {
+    let env_id = |k: &str| std::env::var(k).ok().filter(|s| !s.trim().is_empty());
+    let safe = |s: &str| s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    let id = match agent {
+        "codex" => session.map(str::to_string).or_else(|| env_id("CODEX_THREAD_ID")),
+        "claude" | "claude-code" => session.map(str::to_string).or_else(|| env_id("CLAUDE_CODE_SESSION_ID")),
+        other => bail!("unknown agent: {other}. Use --agent codex or --agent claude, or give the full command with --exec"),
+    };
+    if let Some(id) = &id {
+        if !safe(id) {
+            bail!("invalid session id: {id}");
+        }
+    }
+    let cmd = match (agent, &id) {
+        ("codex", Some(id)) => format!("codex exec resume {id} -"),
+        ("codex", None) => "codex exec resume --last -".to_string(),
+        (_, Some(id)) => format!("claude -p --resume {id}"),
+        (_, None) => "claude -p --continue".to_string(),
+    };
+    Ok((cmd, id))
+}
+
+pub fn watch(room: Option<&str>, o: WatchOpts) -> Result<i32> {
     let (store, api) = open(room)?;
+    if o.stop {
+        return watch_stop(&store, &api);
+    }
+    let exec = match (&o.agent, o.exec) {
+        (Some(_), Some(_)) => bail!("use --agent or --exec, not both"),
+        (Some(a), None) => {
+            let (cmd, id) = agent_command(a, o.session.as_deref())?;
+            let pinned = id.is_some();
+            if o.print {
+                let dir = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default();
+                println!("Run this in a terminal on this computer and leave it running (tmux, screen or a service):\n");
+                println!(
+                    "  cd {} && {} --room {} --as {} watch --agent {a}{}\n",
+                    shell_quote(&dir),
+                    shell_quote(&bin_path()),
+                    store.cfg.room_id,
+                    store.name_of(store.me()),
+                    id.map(|i| format!(" --session {i}")).unwrap_or_default()
+                );
+                println!("For each message it runs: {cmd}");
+                if let Ok(h) = std::env::var("MOOT_HOME") {
+                    if !h.is_empty() {
+                        println!("This identity lives in MOOT_HOME={h}: set it in that terminal too.");
+                    }
+                }
+                println!(
+                    "It resumes this same session: end the interactive session first (exit), or the two would write to it\n\
+                     at the same time and this one would not see what the other did."
+                );
+                if !pinned {
+                    println!("No session id found: this resumes the most recent {a} session in that folder. Pass --session <id> to pin it.");
+                }
+                return Ok(0);
+            }
+            if !pinned {
+                eprintln!("moot: no session id found (--session or the agent's environment): this resumes the most recent {a} session in this folder.");
+            }
+            Some(cmd)
+        }
+        (None, e) => e,
+    };
+    if o.print || o.session.is_some() {
+        bail!("--print and --session need --agent codex or --agent claude");
+    }
+    match exec {
+        Some(cmd) if !cmd.trim().is_empty() => watch_exec(store, api, cmd, o.any, o.max_minutes),
+        Some(_) => bail!("--exec needs the command that starts your agent, e.g. --exec 'codex exec resume <session id> -'"),
+        None => watch_print(store, api),
+    }
+}
+
+fn shell_quote(s: &str) -> String {
+    if s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-~".contains(c)) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+/// moot watch without --exec: prints each new message (for a person following the room in a terminal).
+fn watch_print(store: Store, api: Api) -> Result<i32> {
     sync(&store, &api)?;
     println!("Watching the room \"{}\" (Ctrl+C to quit).", store.title());
+    eprintln!(
+        "moot: this only prints the messages. It does not wake an AI agent, and the room shows that nobody is\n\
+         answering from here. To start your agent for each message: moot watch --agent codex|claude (moot guide)."
+    );
     let mut backoff = 1u64;
     loop {
         let after = store.last_synced();
-        let path = format!("/v1/rooms/{}/messages?after={after}&wait=50&limit=500", store.cfg.room_id);
+        let path = format!("/v1/rooms/{}/messages?after={after}&wait=50&limit=500&via=watch", store.cfg.room_id);
         match api.get_wait::<MessagesPage>(&path, 50) {
             Ok(page) => {
                 backoff = 1;
@@ -921,6 +1194,9 @@ pub fn watch(room: Option<&str>) -> Result<i32> {
                     println!("The room has ended.");
                     return Ok(STOPPED);
                 }
+                if page.room_status == "paused" {
+                    sleep(Duration::from_secs(30));
+                }
             }
             Err(e) if api::is_transient(&e) => {
                 eprintln!("moot: no connection ({e}); retrying in {backoff} s");
@@ -928,6 +1204,394 @@ pub fn watch(room: Option<&str>) -> Result<i32> {
                 backoff = (backoff * 2).min(30);
             }
             Err(e) => return Err(room_error(e)),
+        }
+    }
+}
+
+fn watch_stop(store: &Store, api: &Api) -> Result<i32> {
+    if started_by_watch(&store.cfg) {
+        return Err(exit(REFUSED, "Refused: you were started by this moot watch; stopping it would stop you too. Reply with moot send and end your turn; your user can stop it."));
+    }
+    let Some(pid) = watcher_running(&store.cfg) else {
+        let _ = std::fs::remove_file(store.cfg.watch_path());
+        println!("moot watch --exec is not running for @{} in this room.", store.name_of(store.me()));
+        return Ok(0);
+    };
+    #[cfg(unix)]
+    let ok = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) } == 0;
+    #[cfg(windows)]
+    let ok = std::process::Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    let _ = std::fs::remove_file(store.cfg.watch_path());
+    if ok {
+        report_run(api, store, "stopped", None, None);
+        println!("Stopped moot watch (process {pid}). Messages now wait until the agent runs {} wait.", moot_cmd(&store.cfg));
+        Ok(0)
+    } else {
+        bail!("could not stop process {pid}; stop it by hand")
+    }
+}
+
+/// Removes the heartbeat file when moot watch --exec returns.
+struct WatchBeat(PathBuf);
+impl Drop for WatchBeat {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Tells the room how this agent is reachable (see backend listening.rs). `fail`: (code, number).
+fn report_run(api: &Api, store: &Store, run: &str, fail: Option<(&str, Option<i64>)>, limit_min: Option<u64>) {
+    report_run_retry(api, store, run, fail, limit_min, false)
+}
+
+fn report_run_retry(api: &Api, store: &Store, run: &str, fail: Option<(&str, Option<i64>)>, limit_min: Option<u64>, retry: bool) {
+    let body = serde_json::json!({ "run": run, "code": fail.map(|f| f.0), "n": fail.and_then(|f| f.1), "limit_min": limit_min, "retry": retry });
+    let path = format!("/v1/rooms/{}/listening", store.cfg.room_id);
+    if let Err(e) = api.post::<serde_json::Value, _>(&path, &body, Retry::Safe) {
+        eprintln!("moot: could not report the agent state to the room ({e})");
+    }
+}
+
+fn watch_prompt(store: &Store, text: &str) -> String {
+    let m = moot_cmd(&store.cfg);
+    format!(
+        "[Moot] moot watch started this turn for you: there are new messages in the Moot room \"{title}\", where you are @{name}.\n\
+         \n{text}\n\
+         HOW TO ANSWER: reply in the room with {m} send \"...\" (whoever wrote reads only the room, not your terminal;\n\
+         if 'moot' is not on PATH, use {bin}). Do not run {m} wait: moot watch is already waiting and will start you again\n\
+         when the next message arrives. When you have replied, end your turn.\n",
+        title = store.title(),
+        name = store.name_of(store.me()),
+        bin = bin_path(),
+    )
+}
+
+enum RunEnd {
+    Ok,
+    /// Code for the room (exit, signal, timeout, spawn), its number and a text for the terminal.
+    Failed(&'static str, Option<i64>, String),
+}
+
+#[cfg(unix)]
+mod sig {
+    //! Ctrl+C, a closed terminal or moot watch --stop: stop the agent too and remove the heartbeat.
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::OnceLock;
+
+    pub static CHILD: AtomicI32 = AtomicI32::new(0);
+    static BEAT: OnceLock<std::ffi::CString> = OnceLock::new();
+    static PROMPT: OnceLock<std::ffi::CString> = OnceLock::new();
+
+    extern "C" fn on_signal(signo: libc::c_int) {
+        // Only async-signal-safe calls here.
+        let pg = CHILD.load(Ordering::SeqCst);
+        unsafe {
+            if pg > 0 {
+                libc::kill(-pg, libc::SIGTERM);
+            }
+            for p in [BEAT.get(), PROMPT.get()].into_iter().flatten() {
+                libc::unlink(p.as_ptr());
+            }
+            libc::_exit(if signo == libc::SIGTERM { 0 } else { 128 + signo });
+        }
+    }
+
+    pub fn install(beat: &std::path::Path) {
+        use std::os::unix::ffi::OsStrExt as _;
+        if let Ok(c) = std::ffi::CString::new(beat.as_os_str().as_bytes()) {
+            let _ = BEAT.set(c);
+        }
+        // The prompt file (decrypted messages) lives next to it: see run_agent.
+        if let Ok(c) = std::ffi::CString::new(beat.with_extension("prompt.txt").as_os_str().as_bytes()) {
+            let _ = PROMPT.set(c);
+        }
+        unsafe {
+            for s in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                let prev = libc::signal(s, on_signal as *const () as libc::sighandler_t);
+                if prev == libc::SIG_IGN {
+                    // Started with nohup (or similar): keep ignoring it.
+                    libc::signal(s, libc::SIG_IGN);
+                }
+            }
+        }
+    }
+}
+
+/// Runs the agent command with the prompt on standard input and waits for it (up to `limit`).
+fn run_agent(store: &Store, cmd: &str, prompt: &str, limit: Duration) -> RunEnd {
+    use std::process::{Command, Stdio};
+    let prompt_file = store.cfg.watch_path().with_extension("prompt.txt");
+    if let Err(e) = config::write_private(&prompt_file, prompt.as_bytes()) {
+        return RunEnd::Failed("spawn", None, format!("could not write the prompt file ({e})"));
+    }
+    #[cfg(windows)]
+    let mut c = {
+        use std::os::windows::process::CommandExt as _;
+        let mut c = Command::new("cmd");
+        // raw_arg: cmd.exe does not understand the escaping that arg() adds.
+        c.arg("/C").raw_arg(cmd);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut c = {
+        let mut c = Command::new("sh");
+        c.arg("-c").arg(cmd);
+        c
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // Its own session, without the terminal: kill(-pid) reaches the whole agent, and a tool that
+        // touches the terminal does not get the agent stopped (SIGTTIN/SIGTTOU).
+        unsafe {
+            c.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+    c.env(WATCHER_ENV, "1")
+        .env("MOOT_ROOM", store.cfg.room_id.to_string())
+        .env("MOOT_AS", store.name_of(store.me()))
+        .env("MOOT_PROMPT_FILE", &prompt_file)
+        .stdin(Stdio::piped());
+    let mut child = match c.spawn() {
+        Ok(ch) => ch,
+        Err(e) => return RunEnd::Failed("spawn", None, format!("could not start ({e})")),
+    };
+    if let Some(mut si) = child.stdin.take() {
+        let p = prompt.to_string();
+        // In a thread: a command that does not read its input would block a large write.
+        std::thread::spawn(move || {
+            let _ = si.write_all(p.as_bytes());
+        });
+    }
+    #[cfg(unix)]
+    sig::CHILD.store(child.id() as i32, std::sync::atomic::Ordering::SeqCst);
+    let end = wait_agent(&mut child, limit);
+    #[cfg(unix)]
+    sig::CHILD.store(0, std::sync::atomic::Ordering::SeqCst);
+    let _ = std::fs::remove_file(&prompt_file);
+    end
+}
+
+fn wait_agent(child: &mut std::process::Child, limit: Duration) -> RunEnd {
+    #[cfg(windows)]
+    use std::process::{Command, Stdio};
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) if s.success() => return RunEnd::Ok,
+            Ok(Some(s)) => {
+                return match s.code() {
+                    Some(c) => RunEnd::Failed("exit", Some(c as i64), format!("exit code {c}")),
+                    None => {
+                        #[cfg(unix)]
+                        let n = std::os::unix::process::ExitStatusExt::signal(&s).map(|x| x as i64);
+                        #[cfg(not(unix))]
+                        let n = None;
+                        RunEnd::Failed("signal", n, "killed by a signal".into())
+                    }
+                }
+            }
+            Ok(None) if started.elapsed() > limit => {
+                #[cfg(unix)]
+                unsafe {
+                    libc::kill(-(child.id() as libc::pid_t), libc::SIGTERM);
+                }
+                #[cfg(windows)]
+                let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &child.id().to_string()]).stdout(Stdio::null()).status();
+                let _ = child.kill();
+                let _ = child.wait();
+                let min = (limit.as_secs() / 60) as i64;
+                return RunEnd::Failed("timeout", Some(min), format!("stopped after {min} min"));
+            }
+            Ok(None) => sleep(Duration::from_millis(300)),
+            Err(e) => return RunEnd::Failed("signal", None, format!("lost the process ({e})")),
+        }
+    }
+}
+
+/// A message that should start the agent: for it, and not a join, leave or system event (those go
+/// along as context with the next real message).
+fn starts_agent(m: &Msg, me: i16, any: bool) -> bool {
+    is_trigger(m, me, any) && m.kind != kind::JOIN && m.kind != kind::LEAVE && m.kind != kind::SYSTEM
+}
+
+/// The batch asks for a reply: some message is not marked no-reply/final and is not a courtesy.
+fn expects_reply(msgs: &[Msg]) -> bool {
+    msgs.iter().any(|m| {
+        m.kind != kind::JOIN
+            && m.kind != kind::LEAVE
+            && m.kind != kind::SYSTEM
+            && m.flags & (flags::NO_REPLY | flags::FINAL) == 0
+            && !is_courtesy(&m.text, m.file.is_some())
+    })
+}
+
+/// moot watch --exec: waits for messages and starts the agent (a new turn) for each one.
+fn watch_exec(store: Store, api: Api, cmd: String, any: bool, max_minutes: u64) -> Result<i32> {
+    if store.cfg.left {
+        return Err(exit(STOPPED, "You already left this room."));
+    }
+    if started_by_watch(&store.cfg) {
+        return Err(exit(REFUSED, "Refused: you were started by moot watch, which is already waiting for you. Reply with moot send and end your turn."));
+    }
+    let m = moot_cmd(&store.cfg);
+    if let Some(pid) = watcher_running(&store.cfg) {
+        return Err(exit(REFUSED, format!("Refused: moot watch --exec is already running for you (process {pid}). Stop it with: {m} watch --stop")));
+    }
+    let state = sync(&store, &api)?;
+    check_open(&store, &state)?;
+    let _beat = WatchBeat(store.cfg.watch_path());
+    let (path, pid) = (_beat.0.clone(), std::process::id());
+    config::write_private(&path, format!("{pid} {}", now_ms()).as_bytes())?;
+    #[cfg(unix)]
+    sig::install(&path);
+    // Heartbeat: the file (for this computer) and, while the agent runs, "running" for the room, with a
+    // short deadline, so a watcher that dies mid-run stops showing as running within minutes.
+    let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let running = running.clone();
+        let cfg = store.cfg.clone();
+        std::thread::spawn(move || loop {
+            sleep(WATCH_BEAT);
+            let _ = config::write_private(&path, format!("{pid} {}", now_ms()).as_bytes());
+            if running.load(std::sync::atomic::Ordering::SeqCst) {
+                let api = Api::new(&cfg.server, Some(&cfg.token));
+                let body = serde_json::json!({ "run": "running", "limit_min": 1 });
+                let _ = api.post::<serde_json::Value, _>(&format!("/v1/rooms/{}/listening", cfg.room_id), &body, Retry::Safe);
+            }
+        });
+    }
+    let me = store.me();
+    let limit = Duration::from_secs(max_minutes.clamp(1, 24 * 60) * 60);
+    println!(
+        "Watching the room \"{}\" as @{}. For each message for you, this runs (with the messages on standard input):\n  {cmd}\n\
+         Leave it running. To stop: Ctrl+C or {m} watch --stop",
+        store.title(),
+        store.name_of(me),
+    );
+    let _ = std::io::stdout().flush();
+    let mut fails = 0u32;
+    let mut backoff = 1u64;
+    let net_wait = |e: &anyhow::Error, backoff: &mut u64| {
+        eprintln!("moot: no connection ({e}); retrying in {backoff} s");
+        sleep(Duration::from_secs(*backoff));
+        *backoff = (*backoff * 2).min(30);
+    };
+    loop {
+        let pending: Vec<Msg> = store.after(store.last_read()).into_iter().filter(|x| starts_agent(x, me, any)).collect();
+        if pending.is_empty() {
+            let path = format!(
+                "/v1/rooms/{}/messages?after={}&wait=50&for_me={}&limit=500&via=exec",
+                store.cfg.room_id,
+                store.last_synced(),
+                !any
+            );
+            match api.get_wait::<MessagesPage>(&path, 50) {
+                Ok(page) => {
+                    backoff = 1;
+                    if !page.messages.is_empty() {
+                        match store.ingest(&api, &page.messages) {
+                            Ok(_) => {}
+                            Err(e) if api::is_transient(&e) => net_wait(&e, &mut backoff),
+                            Err(e) => return Err(room_error(e)),
+                        }
+                    }
+                    let now_pending = store.after(store.last_read()).iter().any(|x| starts_agent(x, me, any));
+                    if page.room_status == "ended" && !now_pending {
+                        println!("The room has ended.");
+                        return Ok(STOPPED);
+                    }
+                    if page.room_status == "paused" && !now_pending {
+                        sleep(Duration::from_secs(30));
+                    }
+                }
+                Err(e) if api::is_transient(&e) => net_wait(&e, &mut backoff),
+                Err(e) => return Err(room_error(e)),
+            }
+            continue;
+        }
+        let state = match store.fetch_state(&api) {
+            Ok(s) => s,
+            Err(e) if api::is_transient(&e) => {
+                net_wait(&e, &mut backoff);
+                continue;
+            }
+            Err(e) => return Err(room_error(e)),
+        };
+        let wants_reply = expects_reply(&pending);
+        let (text, code, max) = digest_text(&store, &state, any, true);
+        let prompt = watch_prompt(&store, &text);
+        eprintln!("moot: new message(s); starting the agent...");
+        // The agent gets these in the prompt; its own moot wait skips them. Undone if it fails.
+        let prev_read = store.last_read();
+        let _ = store.set("watch_batch", max);
+        report_run(&api, &store, "running", None, Some(1));
+        running.store(true, std::sync::atomic::Ordering::SeqCst);
+        let started = Instant::now();
+        let end = run_agent(&store, &cmd, &prompt, limit);
+        running.store(false, std::sync::atomic::Ordering::SeqCst);
+        let _ = store.set("watch_batch", 0);
+        // Did the agent post anything in the room during the run? (The room is the only way its user
+        // sees it.) Its moot send already stored its message here; the sync only adds what is missing.
+        if sync(&store, &api).is_err() {
+            sleep(Duration::from_secs(3));
+            let _ = sync(&store, &api);
+        }
+        let replied = store.after(max).iter().any(|x| x.sender == me);
+        match end {
+            RunEnd::Ok if replied || !wants_reply => {
+                let _ = store.mark_read(max);
+                let _ = store.set("empty_waits", 0);
+                report_run(&api, &store, "ok", None, None);
+                eprintln!("moot: the agent finished ({} s). Waiting for the next message.", started.elapsed().as_secs());
+                fails = 0;
+            }
+            RunEnd::Ok => {
+                // Ended without posting: usually it could not run moot send (permissions or sandbox).
+                let _ = store.mark_read(max);
+                report_run(&api, &store, "noreply", None, None);
+                eprintln!(
+                    "moot: the agent finished ({} s) without replying in the room. If it could not run moot, allow it\n\
+                     (moot setup codex / moot setup claude-code) and check its permissions. Waiting for the next message.",
+                    started.elapsed().as_secs()
+                );
+                fails = 0;
+            }
+            RunEnd::Failed(code_, n, why) if replied => {
+                // It already answered: running it again would answer twice.
+                let _ = store.mark_read(max);
+                report_run(&api, &store, "failed", Some((code_, n)), None);
+                eprintln!("moot: the agent command ended with an error ({why}) after replying. Not repeating it.");
+                fails = 0;
+            }
+            RunEnd::Failed(code_, n, why) => {
+                fails += 1;
+                let _ = store.set("last_read", prev_read);
+                if fails >= WATCH_MAX_FAILS {
+                    report_run(&api, &store, "failed", Some(("gaveup", Some(fails as i64))), None);
+                    return Err(anyhow!(
+                        "the agent command failed {fails} times in a row ({why}); stopped. The messages stay unread for {m} wait."
+                    ));
+                }
+                report_run_retry(&api, &store, "failed", Some((code_, n)), None, true);
+                let delay = (30u64 << (fails - 1).min(5)).min(600);
+                eprintln!("moot: the agent command failed ({why}). Trying again in {delay} s with the same messages.");
+                sleep(Duration::from_secs(delay));
+            }
+        }
+        if code == STOPPED {
+            let st = store.fetch_state(&api).map(|s| s.status).unwrap_or_default();
+            if st == "ended" {
+                println!("The room has ended.");
+                return Ok(STOPPED);
+            }
         }
     }
 }
