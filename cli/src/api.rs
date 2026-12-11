@@ -78,6 +78,12 @@ impl Api {
         self.exec(Method::POST, path, Some(serde_json::to_value(body)?), Duration::from_secs(30), retry)
     }
 
+    /// Single attempt with a short timeout for best-effort reports.
+    pub fn post_quick<B: Serialize>(&self, path: &str, body: &B, timeout: Duration) -> Result<()> {
+        self.exec_once(Method::POST, path, Some(serde_json::to_value(body)?), timeout)?;
+        Ok(())
+    }
+
     pub fn put<T: DeserializeOwned, B: Serialize>(&self, path: &str, body: &B) -> Result<T> {
         self.exec(Method::PUT, path, Some(serde_json::to_value(body)?), Duration::from_secs(30), Retry::Safe)
     }

@@ -111,14 +111,24 @@ fn b(a: &Value, k: &str) -> bool {
     a[k].as_bool().unwrap_or(false)
 }
 
+/// Selectors given to moot mcp (--room, --as): used by the room tools when the call names neither.
+type Defaults<'a> = (Option<&'a str>, Option<&'a str>);
+
 /// Command-line arguments equivalent to the tool call.
-fn argv(name: &str, a: &Value) -> Result<Vec<String>, String> {
+fn argv(name: &str, a: &Value, defaults: Defaults) -> Result<Vec<String>, String> {
     let need = |k: &str| s(a, k).ok_or_else(|| format!("missing parameter {k}"));
     let mut v: Vec<String> = Vec::new();
-    if let Some(x) = s(a, "as") {
+    // null or empty counts as absent; a selector in the call replaces both defaults.
+    let (room, identity) = match (s(a, "room"), s(a, "as")) {
+        (None, None) if !matches!(name, "moot_join" | "moot_rooms" | "moot_new" | "moot_guide" | "moot_login") => {
+            (defaults.0.map(str::to_owned), defaults.1.map(str::to_owned))
+        }
+        explicit => explicit,
+    };
+    if let Some(x) = identity {
         v.extend(["--as".into(), x]);
     }
-    if let Some(x) = s(a, "room") {
+    if let Some(x) = room {
         v.extend(["--room".into(), x]);
     }
     match name {
@@ -194,8 +204,8 @@ fn argv(name: &str, a: &Value) -> Result<Vec<String>, String> {
     Ok(v)
 }
 
-fn call(name: &str, args: &Value) -> Value {
-    let argv = match argv(name, args) {
+fn call(name: &str, args: &Value, defaults: Defaults) -> Value {
+    let argv = match argv(name, args, defaults) {
         Ok(v) => v,
         Err(e) => return json!({ "content": [{ "type": "text", "text": e }], "isError": true }),
     };
@@ -221,8 +231,9 @@ fn call(name: &str, args: &Value) -> Value {
     }
 }
 
-fn handle(req: &Value) -> Option<Value> {
-    let id = req.get("id").cloned();
+fn handle(req: &Value, defaults: Defaults) -> Option<Value> {
+    // A notification (no id: initialized, cancelled...) gets no reply and never runs a tool.
+    let id = req.get("id").cloned()?;
     let method = req["method"].as_str().unwrap_or_default();
     let result = match method {
         "initialize" => {
@@ -242,17 +253,17 @@ fn handle(req: &Value) -> Option<Value> {
         "tools/call" => {
             let name = req["params"]["name"].as_str().unwrap_or_default();
             let args = req["params"].get("arguments").cloned().unwrap_or(json!({}));
-            call(name, &args)
+            call(name, &args, defaults)
         }
-        _ if id.is_none() => return None, // notification (initialized, cancelled...)
         _ => {
             return Some(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("method not supported: {method}") } }))
         }
     };
-    id.map(|id| json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+    Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
 }
 
-pub fn serve() -> Result<i32> {
+pub fn serve(room: Option<&str>, identity: Option<&str>) -> Result<i32> {
+    let defaults = (room, identity);
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -262,10 +273,10 @@ pub fn serve() -> Result<i32> {
         }
         let resp = match serde_json::from_str::<Value>(&line) {
             Ok(Value::Array(batch)) => {
-                let r: Vec<Value> = batch.iter().filter_map(handle).collect();
+                let r: Vec<Value> = batch.iter().filter_map(|req| handle(req, defaults)).collect();
                 (!r.is_empty()).then(|| Value::Array(r))
             }
-            Ok(req) => handle(&req),
+            Ok(req) => handle(&req, defaults),
             Err(e) => Some(json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": e.to_string() } })),
         };
         if let Some(r) = resp {
@@ -282,6 +293,7 @@ mod tests {
 
     #[test]
     fn argv_mapping() {
+        let argv = |name, args: &Value| super::argv(name, args, (None, None));
         assert_eq!(argv("moot_send", &json!({"text": "-oi", "as": "codex"})).unwrap(), ["--as", "codex", "send", "--", "-oi"]);
         assert_eq!(argv("moot_send", &json!({"text": "x", "reply_to": 4})).unwrap(), ["reply", "4", "--", "x"]);
         assert_eq!(argv("moot_new", &json!({"title": "T", "invite": ["ana", "bia"]})).unwrap(), ["new", "T", "--invite", "ana", "--invite", "bia"]);
@@ -289,10 +301,27 @@ mod tests {
     }
 
     #[test]
+    fn explicit_tool_selectors_replace_server_defaults() {
+        let defaults = (Some("first"), Some("writer"));
+        assert_eq!(argv("moot_status", &json!({}), defaults).unwrap(), ["--as", "writer", "--room", "first", "status"]);
+        assert_eq!(argv("moot_status", &json!({"room": "second"}), defaults).unwrap(), ["--room", "second", "status"]);
+        assert_eq!(argv("moot_status", &json!({"as": "reader"}), defaults).unwrap(), ["--as", "reader", "status"]);
+        // null counts as absent and keeps the defaults.
+        assert_eq!(
+            argv("moot_status", &json!({"room": null, "as": null}), defaults).unwrap(),
+            ["--as", "writer", "--room", "first", "status"]
+        );
+        assert_eq!(argv("moot_rooms", &json!({}), defaults).unwrap(), ["rooms"]);
+    }
+
+    #[test]
     fn list_and_unknown() {
+        let handle = |req: &Value| super::handle(req, (None, None));
         let r = handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).unwrap();
         assert_eq!(r["result"]["tools"].as_array().unwrap().len(), TOOLS.len());
         assert!(handle(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).is_none());
+        // A notification never runs a tool.
+        assert!(handle(&json!({"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "moot_leave", "arguments": {"confirm": true}}})).is_none());
         let e = handle(&json!({"jsonrpc": "2.0", "id": 2, "method": "nope"})).unwrap();
         assert_eq!(e["error"]["code"], -32601);
     }

@@ -3,10 +3,10 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use moot_core::crypto::{meta_ctx, verify, RoomKey};
 use moot_core::proto::{kind, FileRef, Header, MessageOut, MessagesPage, Payload, Profile, RoomMeta, RoomState, SystemEvent};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
 use crate::api::Api;
 use crate::config::RoomCfg;
@@ -90,9 +90,15 @@ impl Store {
         }
         // 600 before opening: the cache holds decrypted messages (the -wal/-shm files inherit umask 077).
         crate::config::private_file(&cfg.db_path())?;
-        let conn = Connection::open(cfg.db_path())?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;")?;
-        conn.execute_batch(SCHEMA)?;
+        let mut conn = Connection::open(cfg.db_path())?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.pragma_update(None, "journal_mode", "WAL").context("could not enable WAL for the room cache")?;
+        // Reserve the write lock before schema reads so concurrent opens can wait
+        // instead of trying to upgrade a read transaction to a write transaction.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("could not lock the room cache for initialization")?;
+        tx.execute_batch(SCHEMA).context("could not initialize the room cache schema")?;
+        tx.commit()?;
         Ok(Self { conn, key: cfg.room_key()?, cfg: cfg.clone() })
     }
 
@@ -123,9 +129,16 @@ impl Store {
         self.get_i64("last_read")
     }
     pub fn mark_read(&self, seq: i64) -> Result<()> {
-        if seq > self.last_read() {
-            self.set("last_read", seq)?;
-        }
+        self.advance_cursor("last_read", seq)
+    }
+    /// Moves a cursor forward only: another process may have advanced it already.
+    fn advance_cursor(&self, key: &str, seq: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meta (k, v) VALUES (?1, ?2)
+             ON CONFLICT (k) DO UPDATE SET v = excluded.v
+             WHERE CAST(meta.v AS INTEGER) < CAST(excluded.v AS INTEGER)",
+            params![key, seq.to_string()],
+        )?;
         Ok(())
     }
     pub fn title(&self) -> String {
@@ -230,7 +243,7 @@ impl Store {
             let page: MessagesPage = api.get(&format!("/v1/rooms/{}/messages?after={after}&limit=500", self.cfg.room_id))?;
             if page.messages.is_empty() {
                 // Old messages have already left the server's window.
-                self.set("last_synced", page.last_seq)?;
+                self.advance_cursor("last_synced", page.last_seq)?;
                 break;
             }
             self.ingest(api, &page.messages)?;
@@ -244,7 +257,9 @@ impl Store {
             self.fetch_state(api)?;
             members = self.members();
         }
-        let tx = self.conn.unchecked_transaction()?;
+        // Get the write lock before reading seen_ids, so concurrent readers can wait
+        // for the writer instead of failing when they try to upgrade a stale snapshot.
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         for m in msgs {
             let (text, file, valid) = self.decode(m, &members);
             // Replay: the same signed message (sender + client_msg_id) with a different seq is dropped.
@@ -367,6 +382,13 @@ impl Store {
     pub fn after(&self, seq: i64) -> Vec<Msg> {
         self.query("WHERE seq > ?1 ORDER BY seq", &[&seq])
     }
+    /// Read the cursor before the rows so another process syncing this cache
+    /// cannot advance the digest past messages it never saw.
+    pub fn unread_batch(&self, skip_through: i64) -> (Vec<Msg>, i64) {
+        let after = self.last_read().max(skip_through);
+        let through = self.last_synced().max(after);
+        (self.query("WHERE seq > ?1 AND seq <= ?2 ORDER BY seq", &[&after, &through]), through)
+    }
     pub fn range(&self, a: i64, b: i64) -> Vec<Msg> {
         self.query("WHERE seq BETWEEN ?1 AND ?2 ORDER BY seq", &[&a, &b])
     }
@@ -444,8 +466,7 @@ mod tests {
     use moot_core::crypto::SigningKey;
     use uuid::Uuid;
 
-    #[test]
-    fn replay_dropped() {
+    fn cache_with_sender() -> (Store, SigningKey) {
         let key = RoomKey::generate();
         let signer = SigningKey::generate();
         let cfg = RoomCfg {
@@ -459,6 +480,8 @@ mod tests {
             role: "guest".into(),
             joined_at: String::new(),
             left: false,
+            pending_invite: None,
+            joined_invite: None,
             stem: String::new(),
         };
         let conn = Connection::open_in_memory().unwrap();
@@ -468,28 +491,69 @@ mod tests {
             [signer.public().to_vec()],
         )
         .unwrap();
-        let store = Store { conn, key: key.clone(), cfg: cfg.clone() };
-        let header = Header { room_id: cfg.room_id, sender: 2, kind: 0, flags: 0, client_msg_id: [7; 16], reply_to: None, mentions: vec![] };
-        let body = key.seal_message(&header.aad(), br#"{"text":"pay 10"}"#);
+        (Store { conn, key, cfg }, signer)
+    }
+
+    fn signed_message(store: &Store, signer: &SigningKey, seq: i64, id: u8) -> MessageOut {
+        let header = Header { room_id: store.cfg.room_id, sender: 2, kind: 0, flags: 0, client_msg_id: [id; 16], reply_to: None, mentions: vec![] };
+        let body = store.key.seal_message(&header.aad(), br#"{"text":"pay 10"}"#);
         let sig = signer.sign(&header.signed_bytes(&body));
-        let msg = |seq| MessageOut {
+        MessageOut {
             seq,
             sender: 2,
-            client_msg_id: Some(vec![7; 16]),
+            client_msg_id: Some(vec![id; 16]),
             kind: 0,
             flags: 0,
             mentions: vec![],
             reply_to: None,
             targets: vec![],
-            body: body.clone(),
+            body,
             sig: Some(sig.to_vec()),
             created_at: "2026-01-01T00:00:00Z".into(),
-        };
-        let api = Api::new(&cfg.server, None);
+        }
+    }
+
+    #[test]
+    fn replay_dropped() {
+        let (store, signer) = cache_with_sender();
+        let msg = |seq| signed_message(&store, &signer, seq, 7);
+        let api = store.api();
         store.ingest(&api, &[msg(5)]).unwrap();
         store.ingest(&api, &[msg(5), msg(9)]).unwrap();
         assert_eq!(store.msg(5).map(|m| m.text), Some("pay 10".into()));
         assert!(store.msg(9).is_none());
         assert_eq!(store.last_synced(), 9);
+    }
+
+    #[test]
+    fn skipping_prompt_messages_does_not_acknowledge_them() {
+        let (store, signer) = cache_with_sender();
+        let api = store.api();
+        store.ingest(&api, &[signed_message(&store, &signer, 1, 1)]).unwrap();
+        store.ingest(&api, &[signed_message(&store, &signer, 2, 2)]).unwrap();
+
+        let (unread, through) = store.unread_batch(1);
+        assert_eq!(unread.iter().map(|m| m.seq).collect::<Vec<_>>(), [2]);
+        assert_eq!(through, 2);
+        assert_eq!(store.last_read(), 0);
+    }
+
+    #[test]
+    fn acknowledging_one_batch_leaves_later_messages_unread() {
+        let (store, signer) = cache_with_sender();
+        let api = store.api();
+        store.ingest(&api, &[signed_message(&store, &signer, 1, 1)]).unwrap();
+        let (first, through) = store.unread_batch(0);
+        assert_eq!(first.iter().map(|m| m.seq).collect::<Vec<_>>(), [1]);
+
+        store.ingest(&api, &[signed_message(&store, &signer, 2, 2)]).unwrap();
+        store.mark_read(through).unwrap();
+
+        let (second, through) = store.unread_batch(0);
+        assert_eq!(second.iter().map(|m| m.seq).collect::<Vec<_>>(), [2]);
+        assert_eq!(through, 2);
+        store.mark_read(2).unwrap();
+        store.mark_read(1).unwrap();
+        assert_eq!(store.last_read(), 2);
     }
 }

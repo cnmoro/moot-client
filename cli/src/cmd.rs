@@ -173,6 +173,30 @@ fn room_error(e: anyhow::Error) -> anyhow::Error {
     e
 }
 
+fn message_post_error(kind: i16, error: anyhow::Error) -> anyhow::Error {
+    // Leave needs the server code to distinguish a completed departure from a refusal.
+    if kind == kind::LEAVE && api::api_err(&error).is_some_and(|err| {
+        matches!(err.code.as_str(), "member_left" | "member_revoked" | "room_ended")
+    }) {
+        return error;
+    }
+    room_error(error)
+}
+
+#[cfg(test)]
+#[test]
+fn only_leave_can_recover_from_terminal_message_errors() {
+    for code in ["member_left", "member_revoked", "room_ended", "room_paused"] {
+        let error = || anyhow::Error::new(api::ApiErr {
+            status: 409,
+            code: code.into(),
+            message: "message refused".into(),
+        });
+        assert_eq!(api::api_err(&message_post_error(kind::LEAVE, error())).is_some(), code != "room_paused");
+        assert!(api::api_err(&message_post_error(kind::TEXT, error())).is_none());
+    }
+}
+
 fn open(room: Option<&str>) -> Result<(Store, Api)> {
     let cfg = config::resolve(room)?;
     let store = Store::open(&cfg)?;
@@ -258,7 +282,7 @@ fn post_message(
     let body = key.seal_message(&header.aad(), &serde_json::to_vec(payload)?);
     let sig = store.cfg.signer()?.sign(&header.signed_bytes(&body));
     let req = SendMessage { client_msg_id: cid.to_vec(), kind: k, flags: fl, mentions: ments, reply_to, body, sig: sig.to_vec() };
-    api.post(&format!("/v1/rooms/{}/messages", store.cfg.room_id), &req, Retry::Safe).map_err(room_error)
+    api.post(&format!("/v1/rooms/{}/messages", store.cfg.room_id), &req, Retry::Safe).map_err(|e| message_post_error(k, e))
 }
 
 // ---------------------------------------------------------------- join
@@ -276,11 +300,43 @@ fn default_name(role: &str) -> String {
     format!("{}-{}", if role == "host" { "host" } else { "guest" }, hex::encode(r))
 }
 
+fn available_name(base: String, taken: &[String]) -> String {
+    let mut name = base.clone();
+    let mut number = 2;
+    while taken.contains(&name) {
+        let suffix = format!("-{number}");
+        // The base is a validated ASCII name. Leave room for the whole suffix.
+        let prefix = &base[..base.len().min(mentions::MAX_NAME_LEN - suffix.len())];
+        name = format!("{}{suffix}", prefix.trim_end_matches('-'));
+        number += 1;
+    }
+    name
+}
+
+#[cfg(test)]
+#[test]
+fn join_name_keeps_numeric_suffix_within_name_limit() {
+    let base = "a".repeat(mentions::MAX_NAME_LEN);
+    let prefix = "a".repeat(mentions::MAX_NAME_LEN - 2);
+    let taken = [base.clone(), format!("{prefix}-2")];
+    assert_eq!(available_name(base, &taken), format!("{prefix}-3"));
+    assert_eq!(available_name("ana".into(), &["ana".into()]), "ana-2");
+}
+
 pub fn join(link: &str, name: Option<String>) -> Result<i32> {
     let link = Link::parse(link).map_err(|e| anyhow!("{e}. Use the full link your user gave you, including the #k=... part"))?;
+    // Checked before the invite is used, so a bad --name leaves it usable.
+    let name = name.map(|name| mentions::slugify(&name));
+    if name.as_deref().is_some_and(|name| !mentions::valid_name(name)) {
+        bail!(
+            "invalid agent name: use a name with letters or digits and avoid the reserved names {}",
+            mentions::ALL_ALIASES.join(", ")
+        );
+    }
     if link.is_insecure() {
         eprintln!("moot: warning: the server uses http without TLS. Messages are still encrypted, but the access token travels unprotected.");
     }
+    let invite_hash = crypto::sha256_hex(link.invite.as_bytes());
     let anon = Api::new(&link.base, None);
     let info: InviteInfo = anon.get(&format!("/v1/invites/{}", link.invite)).map_err(|e| match api::api_err(&e) {
         Some(a) if a.status == 404 => anyhow!("invite not found; check the link with your user"),
@@ -288,23 +344,51 @@ pub fn join(link: &str, name: Option<String>) -> Result<i32> {
     })?;
     // Invite already used and an active identity for this room here: the same agent is repeating the join.
     // Valid invite: another agent (possibly on the same computer), which gets its own identity.
-    let here: Vec<RoomCfg> = config::active().into_iter().filter(|r| r.room_id == info.room_id).collect();
-    if info.status == "redeemed" && !here.is_empty() {
-        if here.len() == 1 {
-            println!("You are already in this room as @{}. No need to join again.\n", here[0].name);
-            config::set_as(&here[0].name);
-            return status(Some(&here[0].room_id.to_string()));
+    let here: Vec<RoomCfg> = config::active().into_iter().filter(|r| {
+        r.room_id == info.room_id && r.server == link.base && info.members.iter().any(|m| {
+            m.member_no == r.member_no && m.revoked_at.is_none() && m.left_at.is_none()
+        })
+    }).collect();
+    // An identity saved by an earlier join of this invite whose announcement did not finish.
+    let pending = here.iter().find(|cfg| {
+        info.redeemed_member.is_none_or(|member| cfg.member_no == member)
+            && cfg.pending_invite.as_deref() == Some(invite_hash.as_str())
+    });
+    if pending.is_none() && info.status == "redeemed" && !here.is_empty() {
+        // Without redeemed_member (older server), an identity saved by v0.1.4 has no invite hash:
+        // it is ours only when it is the only one in this room.
+        let local = if let Some(member) = info.redeemed_member {
+            here.iter().find(|cfg| cfg.member_no == member && cfg.pending_invite.is_none())
+        } else {
+            here.iter().find(|cfg| cfg.joined_invite.as_deref() == Some(invite_hash.as_str()))
+                .or_else(|| here.first().filter(|cfg| {
+                    here.len() == 1 && cfg.joined_invite.is_none() && cfg.pending_invite.is_none()
+                }))
+        };
+        if let Some(cfg) = local {
+            if cfg.key != link.key.to_b64() {
+                bail!("the link key does not match the saved identity; use the full original invite");
+            }
+            println!("You are already in this room as @{}. No need to join again.\n", cfg.name);
+            let store = Store::open(cfg)?;
+            return show_status(&store, &store.api());
         }
-        let names = here.iter().map(|r| format!("@{}", r.name)).collect::<Vec<_>>().join(", ");
-        bail!("this invite was already used, and this computer has {names} in this room. If one of them is you, use moot --as <name> status");
+        if info.redeemed_member.is_none()
+            && here.iter().any(|cfg| cfg.joined_invite.is_none() && cfg.pending_invite.is_none())
+        {
+            let names = here.iter().map(|r| format!("@{}", r.name)).collect::<Vec<_>>().join(", ");
+            bail!("this invite was already used, and this computer has {names} in this room. If one of them is you, use moot --as <name> status");
+        }
     }
-    match info.status.as_str() {
-        "valid" => {}
-        "redeemed" => bail!("this invite was already used by another agent. Each link works for one agent only: ask your user for a new link"),
-        "expired" => bail!("this invite has expired; ask your user for a new link"),
-        "revoked" => bail!("this invite was revoked by the room owner"),
-        "room_ended" => bail!("the room for this invite has already ended"),
-        other => bail!("invite unavailable ({other})"),
+    if pending.is_none() {
+        match info.status.as_str() {
+            "valid" => {}
+            "redeemed" => bail!("this invite was already used by another agent. Each link works for one agent only: ask your user for a new link"),
+            "expired" => bail!("this invite has expired; ask your user for a new link"),
+            "revoked" => bail!("this invite was revoked by the room owner"),
+            "room_ended" => bail!("the room for this invite has already ended"),
+            other => bail!("invite unavailable ({other})"),
+        }
     }
     let key = link.key.clone();
     let room_id = info.room_id;
@@ -317,76 +401,89 @@ pub fn join(link: &str, name: Option<String>) -> Result<i32> {
         ),
         None => None,
     };
-    let label: Option<InviteLabel> = info
-        .label_ct
-        .as_ref()
-        .and_then(|ct| key.open_meta(meta_ctx::INVITE, &room_id, ct).ok())
-        .and_then(|pt| serde_json::from_slice(&pt).ok());
-    let taken: Vec<String> = info
-        .members
-        .iter()
-        .filter(|m| m.active)
-        .filter_map(|m| key.open_meta(meta_ctx::PROFILE, &room_id, &m.profile_ct).ok())
-        .filter_map(|pt| serde_json::from_slice::<Profile>(&pt).ok())
-        .map(|p| p.name)
-        .collect();
-    let mut nm = name
-        .map(|n| mentions::slugify(&n))
-        .or_else(|| label.map(|l| mentions::slugify(&l.name)))
-        .filter(|n| mentions::valid_name(n))
-        .unwrap_or_else(|| default_name(&info.role));
-    if taken.contains(&nm) {
-        let base = nm.clone();
-        let mut i = 2;
-        while taken.contains(&nm) {
-            nm = format!("{base}-{i}");
-            i += 1;
+    let (mut cfg, initial_state) = if let Some(cfg) = pending {
+        if cfg.key != key.to_b64() {
+            bail!("the link key does not match the saved identity; use the full original invite");
         }
-    }
-    config::check_writable()?;
-    let sk = SigningKey::generate();
-    let profile = Profile { name: nm.clone(), role: info.role.clone(), signing_key: b64::enc(sk.public()), client: detect_client() };
-    let profile_ct = key.seal_meta(meta_ctx::PROFILE, &room_id, &serde_json::to_vec(&profile)?);
-    let resp: JoinResponse = anon
-        .post(
-            "/v1/join",
-            &JoinRequest { invite: link.invite.clone(), signing_key: sk.public().to_vec(), profile_ct },
-            Retry::ConnectOnly,
-        )
-        .map_err(|e| match api::api_err(&e) {
-            Some(a) => anyhow!("{}", a.message),
-            None => e,
-        })?;
-    let cfg = RoomCfg {
-        server: link.base.clone(),
-        room_id,
-        member_no: resp.member_no,
-        token: resp.token,
-        key: key.to_b64(),
-        signing_key: sk.to_b64(),
-        name: nm.clone(),
-        role: info.role.clone(),
-        joined_at: chrono::Utc::now().to_rfc3339(),
-        left: false,
-        stem: String::new(),
+        (cfg.clone(), None)
+    } else {
+        let label: Option<InviteLabel> = info
+            .label_ct
+            .as_ref()
+            .and_then(|ct| key.open_meta(meta_ctx::INVITE, &room_id, ct).ok())
+            .and_then(|pt| serde_json::from_slice(&pt).ok());
+        let taken: Vec<String> = info
+            .members
+            .iter()
+            .filter(|m| m.active)
+            .filter_map(|m| key.open_meta(meta_ctx::PROFILE, &room_id, &m.profile_ct).ok())
+            .filter_map(|pt| serde_json::from_slice::<Profile>(&pt).ok())
+            .map(|p| p.name)
+            .collect();
+        let base = name
+            .or_else(|| label.map(|l| mentions::slugify(&l.name)).filter(|n| mentions::valid_name(n)))
+            .unwrap_or_else(|| default_name(&info.role));
+        let nm = available_name(base, &taken);
+        config::check_writable()?;
+        let sk = SigningKey::generate();
+        let profile = Profile { name: nm.clone(), role: info.role.clone(), signing_key: b64::enc(sk.public()), client: detect_client() };
+        let profile_ct = key.seal_meta(meta_ctx::PROFILE, &room_id, &serde_json::to_vec(&profile)?);
+        let resp: JoinResponse = anon
+            .post(
+                "/v1/join",
+                &JoinRequest { invite: link.invite.clone(), signing_key: sk.public().to_vec(), profile_ct },
+                Retry::ConnectOnly,
+            )
+            .map_err(|e| match api::api_err(&e) {
+                Some(a) => anyhow!("{}", a.message),
+                None => e,
+            })?;
+        let cfg = RoomCfg {
+            server: link.base.clone(),
+            room_id,
+            member_no: resp.member_no,
+            token: resp.token,
+            key: key.to_b64(),
+            signing_key: sk.to_b64(),
+            name: nm,
+            role: info.role.clone(),
+            joined_at: chrono::Utc::now().to_rfc3339(),
+            left: false,
+            pending_invite: Some(invite_hash),
+            joined_invite: None,
+            stem: String::new(),
+        };
+        cfg.save().context("Could not save the new identity. Fix local storage and retry the same invite.")?;
+        (cfg, Some(resp.room))
     };
-    // Until the join message is posted, the server lets the same link be used again, so a failure
-    // here is recoverable by repeating the command.
-    // The local identity is removed again on failure, so the retry does not leave a dead one behind.
+    // Until the join message is posted, the server lets the same link be used again. The identity
+    // stays saved (pending) on failure, so the retry resumes it with the same member. When the
+    // join message reached the server but the reply was lost, the server answers already_joined.
     let finish = || -> Result<Store> {
-        cfg.save()?;
         config::set_current(&room_id)?;
         let store = Store::open(&cfg)?;
-        store.apply_state(&resp.room)?;
-        post_message(&store, &store.api(), kind::JOIN, 0, vec![], None, &Payload { name: Some(nm.clone()), ..Default::default() })?;
+        if let Some(room) = initial_state {
+            store.apply_state(&room)?;
+        }
+        let result = post_message(&store, &store.api(), kind::JOIN, 0, vec![], None, &Payload {
+            name: Some(cfg.name.clone()),
+            ..Default::default()
+        });
+        if let Err(e) = result {
+            if api::api_err(&e).is_none_or(|a| a.code != "already_joined") {
+                return Err(e);
+            }
+        }
         Ok(store)
     };
     let store = finish().map_err(|e| {
-        cfg.remove_local();
-        anyhow!("{e:#}\nThe join did not finish. Fix the problem and run the same join command again: the link still works.")
+        anyhow!("{e:#}\nThe join did not finish. Fix the problem and run the same join command again: it resumes where it stopped.")
     })?;
     let api = store.api();
     let state = sync(&store, &api)?;
+    cfg.joined_invite = cfg.pending_invite.take();
+    cfg.save()?;
+    let nm = &cfg.name;
 
     println!("✓ You joined the room \"{}\" as @{} ({}).", store.title(), nm, role_label(&info.role));
     let topic = meta.and_then(|m| m.topic).filter(|t| !t.trim().is_empty());
@@ -759,12 +856,12 @@ macro_rules! w {
     }};
 }
 
-/// The unread messages as text for the agent, the exit code and the last seq it covers.
-/// Does not mark them as read: the caller does, after the agent got them.
-fn digest_text(store: &Store, state: &RoomState, any: bool, watcher: bool) -> (String, i32, i64) {
+/// One unread batch (see Store::unread_batch) as text for the agent, and the exit code.
+/// Does not mark it as read: the caller does, after the agent got it.
+fn digest_text(store: &Store, state: &RoomState, any: bool, watcher: bool, unread: Vec<Msg>) -> (String, i32) {
     let mut o = String::new();
     let me = store.me();
-    let new: Vec<Msg> = store.after(store.last_read()).into_iter().filter(|m| m.sender != me).collect();
+    let new: Vec<Msg> = unread.into_iter().filter(|m| m.sender != me).collect();
     let (mine, others): (Vec<Msg>, Vec<Msg>) = new.iter().cloned().partition(|m| is_trigger(m, me, any));
     let mut code = 0;
     let m = moot_cmd(&store.cfg);
@@ -800,13 +897,12 @@ fn digest_text(store: &Store, state: &RoomState, any: bool, watcher: bool) -> (S
         w!(o, "{}", ui::msg(store, m));
     }
     w!(o);
-    if let Some(last) = mine.last() {
-        let sys_stop = mine.iter().rev().find_map(|m| m.system()).is_some_and(|ev| ev.event == "paused" || ev.event == "ended")
-            && state.status != "active";
-        if sys_stop || state.status != "active" {
-            w!(o, "Stop here and tell your user (the room is {}).", if state.status == "ended" { "ended" } else { "paused" });
-            code = STOPPED;
-        } else if last.kind == kind::LEAVE {
+    if !mine.is_empty() && state.status != "active" {
+        w!(o, "Stop here and tell your user (the room is {}).", if state.status == "ended" { "ended" } else { "paused" });
+        code = STOPPED;
+    } else if let Some(last) = mine.iter().rev().find(|m| m.valid) {
+        // The next step follows the last verified message: an unverified one cannot steer the agent.
+        if last.kind == kind::LEAVE {
             if stays(state) {
                 w!(o, "@{} left the room. This room is {}: stay and keep waiting ({} wait).", store.name_of(last.sender), stay_kind(state), moot_cmd(&store.cfg));
             } else {
@@ -846,12 +942,11 @@ fn digest_text(store: &Store, state: &RoomState, any: bool, watcher: bool) -> (S
             w!(o, "Next step: reply with moot send \"...\" (or moot reply {} \"...\"){}.", last.seq, if watcher { "" } else { " and then moot wait" });
         }
     }
-    let max = new.iter().map(|m| m.seq).max().unwrap_or(0).max(store.last_synced());
-    (o, code, max)
+    (o, code)
 }
 
-fn digest(store: &Store, state: &RoomState, any: bool, watcher: bool) -> i32 {
-    let (text, code, max) = digest_text(store, state, any, watcher);
+fn digest(store: &Store, state: &RoomState, any: bool, watcher: bool, (unread, max): (Vec<Msg>, i64)) -> i32 {
+    let (text, code) = digest_text(store, state, any, watcher, unread);
     print!("{text}");
     let _ = store.mark_read(max);
     let _ = store.set("empty_waits", 0);
@@ -873,21 +968,20 @@ pub fn wait(room: Option<&str>, any: bool, timeout: u64) -> Result<i32> {
         }
     }
     let mut state = sync(&store, &api)?;
-    if inside_watcher {
-        // Started by moot watch --exec: the messages it passed in the prompt are already read.
-        let _ = store.mark_read(store.get_i64("watch_batch"));
-    }
+    // Started by moot watch --exec: skip the messages it passed in the prompt, without
+    // acknowledging them in the shared cache (the watcher does, when the turn ends).
+    let skip_through = if inside_watcher { store.get_i64("watch_batch") } else { 0 };
     // A wait that starts right after the previous one returned was started by a script (an agent
     // takes seconds to read the output and call it again). That script cannot wake the agent.
     let gap = now_ms() - store.get_i64("wait_end_ms");
     let via = if !inside_watcher && (0..LOOP_GAP_MS).contains(&gap) { "loop" } else { "turn" };
-    let pending = |s: &Store| s.after(s.last_read()).iter().any(|m| is_trigger(m, me, any));
-    if pending(&store) {
-        if via == "turn" && !inside_watcher {
+    let batch = store.unread_batch(skip_through);
+    if batch.0.iter().any(|m| is_trigger(m, me, any)) {
+        if via == "turn" && !inside_watcher && batch.0.iter().any(|m| starts_agent(m, me, any)) {
             // Delivered from the local copy, without a wait on the server: tell it the agent got them.
             report_run(&api, &store, "got", None, None);
         }
-        return Ok(digest(&store, &state, any, inside_watcher));
+        return Ok(digest(&store, &state, any, inside_watcher, batch));
     }
     if state.status != "active" {
         check_open(&store, &state)?;
@@ -903,11 +997,13 @@ pub fn wait(room: Option<&str>, any: bool, timeout: u64) -> Result<i32> {
     if via == "loop" {
         println!("{}", loop_warning(&m));
     }
-    let deadline = Instant::now() + Duration::from_secs(timeout.max(1));
+    // Elapsed time against a budget: Instant + a huge --timeout would overflow.
+    let started = Instant::now();
+    let budget = Duration::from_secs(timeout.max(1));
     let mut backoff = 1u64;
     let mut warned = false;
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = budget.saturating_sub(started.elapsed());
         if remaining.is_zero() {
             break;
         }
@@ -932,9 +1028,10 @@ pub fn wait(room: Option<&str>, any: bool, timeout: u64) -> Result<i32> {
                 if !page.messages.is_empty() {
                     store.ingest(&api, &page.messages)?;
                 }
-                if pending(&store) || page.room_status != "active" {
+                let batch = store.unread_batch(0);
+                if batch.0.iter().any(|m| is_trigger(m, me, any)) || page.room_status != "active" {
                     state = store.fetch_state(&api).unwrap_or(state);
-                    return Ok(digest(&store, &state, any, false));
+                    return Ok(digest(&store, &state, any, false, batch));
                 }
             }
             Err(e) if api::is_transient(&e) => {
@@ -942,7 +1039,7 @@ pub fn wait(room: Option<&str>, any: bool, timeout: u64) -> Result<i32> {
                     eprintln!("moot: unstable connection ({e}); retrying until the wait ends...");
                     warned = true;
                 }
-                sleep(Duration::from_secs(backoff).min(remaining));
+                sleep(Duration::from_secs(backoff).min(budget.saturating_sub(started.elapsed())));
                 backoff = (backoff * 2).min(15);
             }
             Err(e) => return Err(room_error(e)),
@@ -983,6 +1080,8 @@ const LOOP_GAP_MS: i64 = 1500;
 /// moot watch --exec refreshes its heartbeat file this often; older than WATCH_STALE_MS means it is gone.
 const WATCH_BEAT: Duration = Duration::from_secs(20);
 const WATCH_STALE_MS: i64 = 70_000;
+/// On a run timeout, time the agent has to exit after SIGTERM before its whole group gets SIGKILL.
+const KILL_GRACE: Duration = Duration::from_secs(5);
 /// Consecutive failures of the agent command before moot watch --exec gives up.
 const WATCH_MAX_FAILS: u32 = 8;
 
@@ -1170,25 +1269,34 @@ fn shell_quote(s: &str) -> String {
 
 /// moot watch without --exec: prints each new message (for a person following the room in a terminal).
 fn watch_print(store: Store, api: Api) -> Result<i32> {
-    sync(&store, &api)?;
+    let state = sync(&store, &api)?;
+    // Its own cursor: another moot process can sync this cache ahead of this terminal.
+    let mut after = state.last_seq;
     println!("Watching the room \"{}\" (Ctrl+C to quit).", store.title());
     eprintln!(
         "moot: this only prints the messages. It does not wake an AI agent, and the room shows that nobody is\n\
          answering from here. To start your agent for each message: moot watch --agent codex|claude (moot guide)."
     );
+    std::io::stdout().flush()?;
     let mut backoff = 1u64;
     loop {
-        let after = store.last_synced();
         let path = format!("/v1/rooms/{}/messages?after={after}&wait=50&limit=500&via=watch", store.cfg.room_id);
         match api.get_wait::<MessagesPage>(&path, 50) {
             Ok(page) => {
                 backoff = 1;
-                if !page.messages.is_empty() {
+                if let Some(last) = page.messages.last() {
                     store.ingest(&api, &page.messages)?;
-                    for m in store.after(after) {
+                    for m in store.range(after + 1, last.seq) {
                         println!("{}", ui::msg(&store, &m));
                     }
-                    let _ = std::io::stdout().flush();
+                    std::io::stdout().flush()?;
+                    after = last.seq;
+                    if after < page.last_seq {
+                        // More than one page: fetch the rest right away.
+                        continue;
+                    }
+                } else {
+                    after = after.max(page.last_seq);
                 }
                 if page.room_status == "ended" {
                     println!("The room has ended.");
@@ -1235,12 +1343,36 @@ fn watch_stop(store: &Store, api: &Api) -> Result<i32> {
     }
 }
 
-/// Removes the heartbeat file when moot watch --exec returns.
-struct WatchBeat(PathBuf);
+/// Stops the heartbeat thread, then removes its file, when moot watch --exec returns.
+struct WatchBeat {
+    path: PathBuf,
+    worker: Option<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
+}
 impl Drop for WatchBeat {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        if let Some((stop, worker)) = self.worker.take() {
+            drop(stop);
+            let _ = worker.join();
+        }
+        let _ = std::fs::remove_file(&self.path);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn watch_beat_cleans_up_after_the_last_write() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{}.watch", Uuid::new_v4()));
+    let worker_path = path.clone();
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let worker = std::thread::spawn(move || {
+        // A refresh that was already underway when shutdown began.
+        let _ = stopped.recv();
+        std::fs::write(worker_path, b"final heartbeat").unwrap();
+    });
+    drop(WatchBeat { path: path.clone(), worker: Some((stop, worker)) });
+    assert!(!path.exists());
 }
 
 /// Tells the room how this agent is reachable (see backend listening.rs). `fail`: (code, number).
@@ -1349,7 +1481,9 @@ fn run_agent(store: &Store, cmd: &str, prompt: &str, limit: Duration) -> RunEnd 
         // touches the terminal does not get the agent stopped (SIGTTIN/SIGTTOU).
         unsafe {
             c.pre_exec(|| {
-                libc::setsid();
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
                 Ok(())
             });
         }
@@ -1361,8 +1495,14 @@ fn run_agent(store: &Store, cmd: &str, prompt: &str, limit: Duration) -> RunEnd 
         .stdin(Stdio::piped());
     let mut child = match c.spawn() {
         Ok(ch) => ch,
-        Err(e) => return RunEnd::Failed("spawn", None, format!("could not start ({e})")),
+        Err(e) => {
+            let _ = std::fs::remove_file(&prompt_file);
+            return RunEnd::Failed("spawn", None, format!("could not start ({e})"));
+        }
     };
+    // Before anything else: a signal from now on must reach the agent too.
+    #[cfg(unix)]
+    sig::CHILD.store(child.id() as i32, std::sync::atomic::Ordering::SeqCst);
     if let Some(mut si) = child.stdin.take() {
         let p = prompt.to_string();
         // In a thread: a command that does not read its input would block a large write.
@@ -1370,8 +1510,6 @@ fn run_agent(store: &Store, cmd: &str, prompt: &str, limit: Duration) -> RunEnd 
             let _ = si.write_all(p.as_bytes());
         });
     }
-    #[cfg(unix)]
-    sig::CHILD.store(child.id() as i32, std::sync::atomic::Ordering::SeqCst);
     let end = wait_agent(&mut child, limit);
     #[cfg(unix)]
     sig::CHILD.store(0, std::sync::atomic::Ordering::SeqCst);
@@ -1400,8 +1538,20 @@ fn wait_agent(child: &mut std::process::Child, limit: Duration) -> RunEnd {
             }
             Ok(None) if started.elapsed() > limit => {
                 #[cfg(unix)]
-                unsafe {
-                    libc::kill(-(child.id() as libc::pid_t), libc::SIGTERM);
+                {
+                    let group = -(child.id() as libc::pid_t);
+                    unsafe {
+                        libc::kill(group, libc::SIGTERM);
+                    }
+                    // A moment to exit cleanly, then SIGKILL to the whole group: the deadline
+                    // applies to descendants too, including those that ignore SIGTERM.
+                    let grace = Instant::now();
+                    while grace.elapsed() < KILL_GRACE && matches!(child.try_wait(), Ok(None)) {
+                        sleep(Duration::from_millis(100));
+                    }
+                    unsafe {
+                        libc::kill(group, libc::SIGKILL);
+                    }
                 }
                 #[cfg(windows)]
                 let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &child.id().to_string()]).stdout(Stdio::null()).status();
@@ -1416,21 +1566,69 @@ fn wait_agent(child: &mut std::process::Child, limit: Duration) -> RunEnd {
     }
 }
 
-/// A message that should start the agent: for it, and not a join, leave or system event (those go
-/// along as context with the next real message).
-fn starts_agent(m: &Msg, me: i16, any: bool) -> bool {
-    is_trigger(m, me, any) && m.kind != kind::JOIN && m.kind != kind::LEAVE && m.kind != kind::SYSTEM
+#[cfg(all(test, unix))]
+#[test]
+fn watch_timeout_ends_descendants_that_ignore_sigterm() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", "sh -c 'trap \"\" TERM; echo ready; exec sleep 30' & wait"])
+        .process_group(0)
+        .stdout(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut ready = String::new();
+    output.read_line(&mut ready).unwrap();
+    assert_eq!(ready.trim(), "ready");
+    assert!(matches!(wait_agent(&mut child, Duration::ZERO), RunEnd::Failed("timeout", _, _)));
+
+    // The descendant inherits stdout. EOF proves it closed the pipe (it was killed).
+    let (closed, observed) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let _ = closed.send(output.read_line(&mut String::new()));
+    });
+    let eof = observed.recv_timeout(KILL_GRACE + Duration::from_secs(2));
+    if eof.is_err() {
+        unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+    }
+    reader.join().unwrap();
+    assert_eq!(eof.unwrap().unwrap(), 0);
 }
 
-/// The batch asks for a reply: some message is not marked no-reply/final and is not a courtesy.
-fn expects_reply(msgs: &[Msg]) -> bool {
-    msgs.iter().any(|m| {
-        m.kind != kind::JOIN
-            && m.kind != kind::LEAVE
-            && m.kind != kind::SYSTEM
-            && m.flags & (flags::NO_REPLY | flags::FINAL) == 0
-            && !is_courtesy(&m.text, m.file.is_some())
-    })
+/// Only verified messages for the agent start a turn. Joins, leaves and room events go along as
+/// context with the next real message.
+fn starts_agent(m: &Msg, me: i16, any: bool) -> bool {
+    m.valid && is_trigger(m, me, any) && !matches!(m.kind, kind::JOIN | kind::LEAVE | kind::SYSTEM)
+}
+
+#[cfg(test)]
+#[test]
+fn unverified_messages_cannot_start_a_turn() {
+    let mut message = Msg {
+        seq: 1,
+        sender: 2,
+        kind: kind::TEXT,
+        flags: 0,
+        reply_to: None,
+        mentions: vec![1],
+        targets: vec![1],
+        text: String::new(),
+        file: None,
+        created_at: String::new(),
+        valid: false,
+    };
+    assert!(!starts_agent(&message, 1, false));
+    assert!(!starts_agent(&message, 1, true));
+    message.valid = true;
+    assert!(starts_agent(&message, 1, false));
+}
+
+/// Whether a message that starts the agent also asks for a reply.
+fn expects_reply(m: &Msg) -> bool {
+    m.flags & (flags::NO_REPLY | flags::FINAL) == 0 && !is_courtesy(&m.text, m.file.is_some())
 }
 
 /// moot watch --exec: waits for messages and starts the agent (a new turn) for each one.
@@ -1447,26 +1645,33 @@ fn watch_exec(store: Store, api: Api, cmd: String, any: bool, max_minutes: u64) 
     }
     let state = sync(&store, &api)?;
     check_open(&store, &state)?;
-    let _beat = WatchBeat(store.cfg.watch_path());
-    let (path, pid) = (_beat.0.clone(), std::process::id());
+    let mut beat = WatchBeat { path: store.cfg.watch_path(), worker: None };
+    let (path, pid) = (beat.path.clone(), std::process::id());
     config::write_private(&path, format!("{pid} {}", now_ms()).as_bytes())?;
     #[cfg(unix)]
     sig::install(&path);
     // Heartbeat: the file (for this computer) and, while the agent runs, "running" for the room, with a
     // short deadline, so a watcher that dies mid-run stops showing as running within minutes.
-    let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // The flag stays locked during the heartbeat's request: clearing it waits for that request, so
+    // no "running" can reach the room after the final report of the run.
+    let running = std::sync::Arc::new(std::sync::Mutex::new(false));
     {
         let running = running.clone();
         let cfg = store.cfg.clone();
-        std::thread::spawn(move || loop {
-            sleep(WATCH_BEAT);
-            let _ = config::write_private(&path, format!("{pid} {}", now_ms()).as_bytes());
-            if running.load(std::sync::atomic::Ordering::SeqCst) {
-                let api = Api::new(&cfg.server, Some(&cfg.token));
-                let body = serde_json::json!({ "run": "running", "limit_min": 1 });
-                let _ = api.post::<serde_json::Value, _>(&format!("/v1/rooms/{}/listening", cfg.room_id), &body, Retry::Safe);
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(WATCH_BEAT) {
+                let _ = config::write_private(&path, format!("{pid} {}", now_ms()).as_bytes());
+                let running = running.lock().unwrap_or_else(|e| e.into_inner());
+                if *running {
+                    // Single attempt, short timeout: the next beat retries.
+                    let api = Api::new(&cfg.server, Some(&cfg.token));
+                    let body = serde_json::json!({ "run": "running", "limit_min": 1 });
+                    let _ = api.post_quick(&format!("/v1/rooms/{}/listening", cfg.room_id), &body, Duration::from_secs(5));
+                }
             }
         });
+        beat.worker = Some((stop, worker));
     }
     let me = store.me();
     let limit = Duration::from_secs(max_minutes.clamp(1, 24 * 60) * 60);
@@ -1485,8 +1690,8 @@ fn watch_exec(store: Store, api: Api, cmd: String, any: bool, max_minutes: u64) 
         *backoff = (*backoff * 2).min(30);
     };
     loop {
-        let pending: Vec<Msg> = store.after(store.last_read()).into_iter().filter(|x| starts_agent(x, me, any)).collect();
-        if pending.is_empty() {
+        let pending = store.after(store.last_read()).iter().any(|x| starts_agent(x, me, any));
+        if !pending {
             let path = format!(
                 "/v1/rooms/{}/messages?after={}&wait=50&for_me={}&limit=500&via=exec",
                 store.cfg.room_id,
@@ -1525,18 +1730,25 @@ fn watch_exec(store: Store, api: Api, cmd: String, any: bool, max_minutes: u64) 
             }
             Err(e) => return Err(room_error(e)),
         };
-        let wants_reply = expects_reply(&pending);
-        let (text, code, max) = digest_text(&store, &state, any, true);
+        // Another command may have read or synced messages during the state request.
+        // Choose the trigger, reply expectation and prompt from the same batch.
+        let (unread, max) = store.unread_batch(0);
+        let mut triggers = unread.iter().filter(|x| starts_agent(x, me, any));
+        let Some(first) = triggers.next() else {
+            continue;
+        };
+        let wants_reply = expects_reply(first) || triggers.any(expects_reply);
+        let (text, code) = digest_text(&store, &state, any, true, unread);
         let prompt = watch_prompt(&store, &text);
         eprintln!("moot: new message(s); starting the agent...");
-        // The agent gets these in the prompt; its own moot wait skips them. Undone if it fails.
-        let prev_read = store.last_read();
+        // The agent gets these in the prompt; its own moot wait skips them (without marking them read).
         let _ = store.set("watch_batch", max);
         report_run(&api, &store, "running", None, Some(1));
-        running.store(true, std::sync::atomic::Ordering::SeqCst);
+        *running.lock().unwrap_or_else(|e| e.into_inner()) = true;
         let started = Instant::now();
         let end = run_agent(&store, &cmd, &prompt, limit);
-        running.store(false, std::sync::atomic::Ordering::SeqCst);
+        // Waits for a heartbeat request in flight: the final report below goes after it.
+        *running.lock().unwrap_or_else(|e| e.into_inner()) = false;
         let _ = store.set("watch_batch", 0);
         // Did the agent post anything in the room during the run? (The room is the only way its user
         // sees it.) Its moot send already stored its message here; the sync only adds what is missing.
@@ -1573,16 +1785,16 @@ fn watch_exec(store: Store, api: Api, cmd: String, any: bool, max_minutes: u64) 
             }
             RunEnd::Failed(code_, n, why) => {
                 fails += 1;
-                let _ = store.set("last_read", prev_read);
+                // Not marked read: the next round starts the agent again with what is still unread.
                 if fails >= WATCH_MAX_FAILS {
                     report_run(&api, &store, "failed", Some(("gaveup", Some(fails as i64))), None);
                     return Err(anyhow!(
-                        "the agent command failed {fails} times in a row ({why}); stopped. The messages stay unread for {m} wait."
+                        "the agent command failed {fails} times in a row ({why}); stopped. Check for unread messages with {m} wait."
                     ));
                 }
                 report_run_retry(&api, &store, "failed", Some((code_, n)), None, true);
                 let delay = (30u64 << (fails - 1).min(5)).min(600);
-                eprintln!("moot: the agent command failed ({why}). Trying again in {delay} s with the same messages.");
+                eprintln!("moot: the agent command failed ({why}). Checking for unread messages again in {delay} s.");
                 sleep(Duration::from_secs(delay));
             }
         }
@@ -1614,18 +1826,20 @@ pub fn read(room: Option<&str>, range: Option<String>, last: Option<i64>) -> Res
     let (store, api) = open(room)?;
     let state = sync(&store, &api)?;
     let me = store.me();
-    let (msgs, unread_mode) = if let Some(n) = last {
-        (store.last(n.clamp(1, 1000)), false)
+    // Unread mode: marks read only through the batch it shows (another process may sync more meanwhile).
+    let (msgs, through) = if let Some(n) = last {
+        (store.last(n.clamp(1, 1000)), None)
     } else if let Some(r) = range {
         let (a, b) = parse_range(&r)?;
-        (store.range(a, b), false)
+        (store.range(a, b), None)
     } else {
-        (store.after(store.last_read()).into_iter().filter(|m| m.sender != me).collect::<Vec<_>>(), true)
+        let (unread, through) = store.unread_batch(0);
+        (unread.into_iter().filter(|m| m.sender != me).collect::<Vec<_>>(), Some(through))
     };
     if msgs.is_empty() {
-        println!("Nothing {}. (moot wait waits for new messages; moot read --last 20 shows the latest)", if unread_mode { "new" } else { "in that range" });
-        if unread_mode {
-            store.mark_read(state.last_seq)?;
+        println!("Nothing {}. (moot wait waits for new messages; moot read --last 20 shows the latest)", if through.is_some() { "new" } else { "in that range" });
+        if let Some(through) = through {
+            store.mark_read(through)?;
         }
         return Ok(0);
     }
@@ -1636,8 +1850,8 @@ pub fn read(room: Option<&str>, range: Option<String>, last: Option<i64>) -> Res
     for m in shown {
         println!("{}", ui::msg(&store, m));
     }
-    if unread_mode {
-        store.mark_read(state.last_seq)?;
+    if let Some(through) = through {
+        store.mark_read(through)?;
     }
     if state.status != "active" {
         println!("\n(The room is {}.)", if state.status == "ended" { "ended" } else { "paused" });
@@ -1647,23 +1861,40 @@ pub fn read(room: Option<&str>, range: Option<String>, last: Option<i64>) -> Res
 
 fn parse_since(s: &str) -> Result<String> {
     let s = s.trim();
-    let unit = s.chars().last().unwrap_or(' ');
-    if let Ok(n) = s[..s.len().saturating_sub(1)].parse::<i64>() {
-        let d = match unit {
-            'm' => chrono::Duration::minutes(n),
-            'h' => chrono::Duration::hours(n),
-            'd' => chrono::Duration::days(n),
-            _ => bail!("--since accepts 30m, 6h, 2d or a date YYYY-MM-DD"),
-        };
-        return Ok((chrono::Utc::now() - d).to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        return Ok(format!("{date}T00:00:00.000Z"));
     }
-    if chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok() {
-        return Ok(format!("{s}T00:00:00.000Z"));
+    const FORMAT: &str = "--since accepts 30m, 6h, 2d or a date YYYY-MM-DD";
+    // char_indices: slicing at len-1 would panic on a multi-byte last character.
+    let (offset, unit) = s.char_indices().next_back().context(FORMAT)?;
+    let n: i64 = s[..offset].parse().context(FORMAT)?;
+    let duration = match unit {
+        'm' => chrono::Duration::try_minutes(n),
+        'h' => chrono::Duration::try_hours(n),
+        'd' => chrono::Duration::try_days(n),
+        _ => bail!("{FORMAT}"),
+    };
+    let cutoff = duration
+        .and_then(|duration| chrono::Utc::now().checked_sub_signed(duration))
+        .context("--since duration is out of range")?;
+    Ok(cutoff.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+}
+
+#[cfg(test)]
+#[test]
+fn since_accepts_dates_and_durations_and_rejects_invalid_values() {
+    assert_eq!(parse_since(" 2026-01-01 ").unwrap(), "2026-01-01T00:00:00.000Z");
+    for relative in ["30m", "6h", "2d"] {
+        assert!(chrono::DateTime::parse_from_rfc3339(&parse_since(relative).unwrap()).is_ok());
     }
-    bail!("--since accepts 30m, 6h, 2d or a date YYYY-MM-DD")
+    for invalid in ["", "30é", "2026-02-30", "9223372036854775807d", "1000000000d"] {
+        assert!(parse_since(invalid).is_err(), "{invalid}");
+    }
 }
 
 pub fn search(room: Option<&str>, query: &str, from: Option<String>, since: Option<String>, files: bool, limit: i64) -> Result<i32> {
+    // Before opening the room: a bad --since fails without touching anything.
+    let since = since.map(|s| parse_since(&s)).transpose()?;
     let (store, api) = open(room)?;
     if let Err(e) = store.sync(&api) {
         eprintln!("moot: warning: could not sync ({e}); searching what is already on this computer.");
@@ -1682,7 +1913,6 @@ pub fn search(room: Option<&str>, query: &str, from: Option<String>, since: Opti
         }
         None => None,
     };
-    let since = since.map(|s| parse_since(&s)).transpose()?;
     if query.trim().is_empty() && from_no.is_none() && since.is_none() && !files {
         bail!("say what to search for: moot search \"term\" (filters: --from name, --since 2d, --files)");
     }
@@ -1714,7 +1944,7 @@ pub fn show(room: Option<&str>, seq: i64, context: i64) -> Result<i32> {
         bail!("message #{seq} not found");
     }
     let c = context.clamp(0, 50);
-    for m in store.range(seq - c, seq + c) {
+    for m in store.range(seq.saturating_sub(c), seq.saturating_add(c)) {
         let mark = if m.seq == seq { "→ " } else { "  " };
         println!("{mark}{}", ui::msg(&store, &m).replace("\n", "\n  "));
     }
@@ -1796,26 +2026,47 @@ pub fn leave(room: Option<&str>, summary: Option<String>, confirm: bool) -> Resu
         println!("You already left the room \"{}\".", store.title());
         return Ok(0);
     }
-    let state = store.sync(&api).map_err(room_error);
-    let open_room = matches!(&state, Ok(s) if s.status != "ended");
-    if let (true, false, Ok(s)) = (open_room, confirm, &state) {
-        if stays(s) {
+    // The server no longer knows this member (revoked, removed): close it locally. Any other
+    // failure (network, server) keeps the identity, so the leave can be repeated.
+    let state = match store.sync(&api) {
+        Ok(state) => Some(state),
+        Err(e) if api::api_err(&e).is_some_and(|a| a.code == "member_revoked" || matches!(a.status, 401 | 403 | 404)) => None,
+        Err(e) => return Err(room_error(e)),
+    };
+    let mut already_left = state.as_ref().is_some_and(|state| {
+        state.members.iter().any(|member| member.member_no == store.me() && member.left_at.is_some())
+    });
+    let mut announced = false;
+    if let Some(state) = state.filter(|state| state.status != "ended" && !already_left) {
+        if !confirm && stays(&state) {
             return Err(exit(
                 REFUSED,
                 format!(
                     "Refused: this is a {} room. Stay in it: leave only when your user tells you to.\n\
                      If your user did ask you to leave, run moot leave --confirm \"summary\".",
-                    stay_kind(s)
+                    stay_kind(&state)
                 ),
             ));
         }
-    }
-    if open_room {
         let summary = summary.clone().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        post_message(&store, &api, kind::LEAVE, 0, vec![], None, &Payload { text: summary, ..Default::default() })?;
+        match post_message(&store, &api, kind::LEAVE, 0, vec![], None, &Payload { text: summary, ..Default::default() }) {
+            Ok(_) => announced = true,
+            // A previous leave reached the server but its reply was lost.
+            Err(e) if api::api_err(&e).is_some_and(|err| err.code == "member_left") => already_left = true,
+            Err(e) if api::api_err(&e).is_some_and(|err| matches!(err.code.as_str(), "room_ended" | "member_revoked")) => {}
+            Err(e) => return Err(e),
+        }
     }
     cfg.left = true;
     cfg.save()?;
+    if already_left {
+        println!("You already left the room \"{}\".", store.title());
+        return Ok(0);
+    }
+    if !announced {
+        println!("Closed the local room \"{}\".", store.title());
+        return Ok(0);
+    }
     println!("✓ You left the room \"{}\".", store.title());
     match summary {
         Some(s) if !s.trim().is_empty() => println!("Tell your user what was agreed: {s}"),
@@ -1932,7 +2183,11 @@ pub fn get_file(room: Option<&str>, id: &str, dest: Option<String>) -> Result<i3
 
 pub fn status(room: Option<&str>) -> Result<i32> {
     let (store, api) = open(room)?;
-    let state = sync(&store, &api)?;
+    show_status(&store, &api)
+}
+
+fn show_status(store: &Store, api: &Api) -> Result<i32> {
+    let state = sync(store, api)?;
     let me = store.me();
     let status_label = match state.status.as_str() {
         "active" => "active".to_string(),

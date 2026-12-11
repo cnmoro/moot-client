@@ -70,7 +70,7 @@ pub fn private_dir(dir: &std::path::Path) -> Result<()> {
 /// Checks that local state can be written (a sandbox may block ~/.moot). Called before anything
 /// irreversible on the server, such as using an invite.
 pub fn check_writable() -> Result<()> {
-    let probe = rooms_dir().join(".write-test");
+    let probe = rooms_dir().join(format!(".write-test-{}", Uuid::new_v4()));
     write_private(&probe, b"ok").and_then(|_| fs::remove_file(&probe).map_err(Into::into)).map_err(|e| {
         anyhow::anyhow!(
             "cannot write to {} ({e:#}). moot keeps the room credentials there. If you run in a sandbox, \
@@ -101,21 +101,80 @@ pub fn write_private(path: &PathBuf, data: &[u8]) -> Result<()> {
     if let Some(dir) = path.parent() {
         private_dir(dir)?;
     }
-    // Unique per file and process: x.json and x.watch would otherwise share x.tmp.
-    let tmp = PathBuf::from(format!("{}.{}.tmp", path.display(), std::process::id()));
+    // Unique per call: the heartbeat thread and the main thread can write at the same time.
+    let tmp = path.with_file_name(format!(".write-{}.tmp", Uuid::new_v4()));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
     {
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp).with_context(|| format!("could not write {}", tmp.display()))?;
-        f.write_all(data)?;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
-    fs::rename(&tmp, path)?;
-    Ok(())
+    let mut file = opts.open(&tmp).with_context(|| format!("could not write {}", tmp.display()))?;
+    let written = file.write_all(data);
+    drop(file);
+    let result = written.and_then(|()| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result.with_context(|| format!("could not write {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pending_config() -> RoomCfg {
+        serde_json::from_value(serde_json::json!({
+            "server": "http://localhost",
+            "room_id": Uuid::nil(),
+            "member_no": 1,
+            "token": "",
+            "key": "",
+            "signing_key": "",
+            "name": "agent",
+            "role": "guest",
+            "joined_at": "2026-12-10T00:00:00Z",
+            "pending_invite": "test-hash"
+        })).unwrap()
+    }
+
+    #[test]
+    fn room_config_reads_pending_join_without_completed_invite() {
+        let cfg = pending_config();
+        assert_eq!(cfg.pending_invite.as_deref(), Some("test-hash"));
+        assert_eq!(cfg.joined_invite, None);
+    }
+
+    #[test]
+    fn room_config_from_v0_1_4_has_no_invite_hashes() {
+        let mut value = serde_json::to_value(pending_config()).unwrap();
+        value.as_object_mut().unwrap().remove("pending_invite");
+        let cfg: RoomCfg = serde_json::from_value(value).unwrap();
+        assert_eq!((cfg.pending_invite, cfg.joined_invite), (None, None));
+    }
+
+    #[test]
+    fn private_write_preserves_stale_temporary_file() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target")
+            .join(format!("private-write-{}", Uuid::new_v4()));
+        private_dir(&dir).unwrap();
+        let path = dir.join("state");
+        let stale = dir.join(format!("state.{}.tmp", std::process::id()));
+        fs::write(&stale, b"stale").unwrap();
+
+        let written = write_private(&path, b"new state");
+        let state = fs::read(&path);
+        let preserved = fs::read(&stale);
+        let entries = fs::read_dir(&dir).unwrap().count();
+        fs::remove_dir_all(dir).unwrap();
+
+        written.unwrap();
+        assert_eq!(state.unwrap(), b"new state");
+        assert_eq!(preserved.unwrap(), b"stale");
+        assert_eq!(entries, 2);
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -133,6 +192,12 @@ pub struct RoomCfg {
     pub joined_at: String,
     #[serde(default)]
     pub left: bool,
+    /// Hash of the invite while the join announcement is pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_invite: Option<String>,
+    /// Hash of the invite that created this identity after the announcement completes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joined_invite: Option<String>,
     /// File name (without extension) it was loaded from; empty for a new identity.
     #[serde(skip)]
     pub stem: String,
@@ -145,13 +210,6 @@ impl RoomCfg {
         } else {
             self.stem.clone()
         }
-    }
-    /// Deletes this identity's local files (credentials and cache).
-    pub fn remove_local(&self) {
-        let _ = fs::remove_file(rooms_dir().join(format!("{}.json", self.stem())));
-        let _ = fs::remove_file(self.db_path());
-        let _ = fs::remove_file(self.watch_path());
-        let _ = fs::remove_file(self.watch_path().with_extension("prompt.txt"));
     }
     /// Heartbeat of moot watch --exec for this identity: "pid unix_ms", refreshed while it runs.
     pub fn watch_path(&self) -> PathBuf {

@@ -272,6 +272,8 @@ pub struct InviteInfo {
     pub role: String,
     pub status: String,
     pub redeemed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redeemed_member: Option<i16>,
     pub expired: bool,
     #[serde(with = "serde_opt_bytes", default)]
     pub label_ct: Option<Vec<u8>>,
@@ -346,6 +348,15 @@ pub struct ApiErrorBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invite_info_accepts_a_response_without_the_redeemed_member() {
+        let info: InviteInfo = serde_json::from_value(serde_json::json!({
+            "room_id": Uuid::nil(), "role": "agent", "status": "redeemed",
+            "redeemed": true, "expired": false, "members": [], "max_agents": 3
+        })).unwrap();
+        assert_eq!(info.redeemed_member, None);
+    }
 
     #[test]
     fn header_mentions_order_irrelevant() {

@@ -329,7 +329,7 @@ fn main() {
         }
         Cmd::Inbox { hook } => cmd::inbox(hook),
         Cmd::Setup { agent, yes, remove } => setup::run(&agent, yes, remove),
-        Cmd::Mcp => mcp::serve(),
+        Cmd::Mcp => mcp::serve(cli.room.as_deref(), cli.as_name.as_deref()),
         Cmd::Dev { action } => match action {
             DevCmd::Vectors => {
                 println!("{}", serde_json::to_string_pretty(&moot_core::vectors::generate()).unwrap());
