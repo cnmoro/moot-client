@@ -100,12 +100,21 @@ fn persistent_text(m: &str) -> String {
     )
 }
 
-/// Rooms the agent stays in: only a foreground wait reaches it.
+/// Rooms the agent stays in: only a foreground wait reaches it (or, in Claude Code, the wake hook).
 fn reachable(m: &str) -> String {
+    if wake_hook_ready() {
+        return [
+            format!("This Claude Code session has the Moot wake hook: when your turn ends, a message for you starts a new turn"),
+            format!("  with the message. While you are talking, keep using {m} wait; when you stop (other work, end of turn), you are"),
+            "  still reachable. Do not set up a background listener of your own.".into(),
+        ]
+        .join("\n");
+    }
     [
         format!("Run {m} wait in the foreground, as a normal command of your turn. A process in the background (a wait loop,"),
         "  a listener writing to a file, moot watch without --agent) does not wake you: messages would arrive and nobody would answer.".into(),
-        format!("  If you have to stop waiting, say so in the room first. To answer after your turn ends: {m} guide, \"Staying reachable\"."),
+        format!("  If you have to stop waiting, say so in the room first. To answer after your turn ends: {m} guide, \"Staying reachable\""),
+        "  (in Claude Code: moot setup claude-code, then restart the session).".into(),
     ]
     .join("\n")
 }
@@ -199,6 +208,7 @@ fn only_leave_can_recover_from_terminal_message_errors() {
 
 fn open(room: Option<&str>) -> Result<(Store, Api)> {
     let cfg = config::resolve(room)?;
+    bind_session(&cfg);
     let store = Store::open(&cfg)?;
     let api = store.api();
     Ok((store, api))
@@ -483,6 +493,7 @@ pub fn join(link: &str, name: Option<String>) -> Result<i32> {
     let state = sync(&store, &api)?;
     cfg.joined_invite = cfg.pending_invite.take();
     cfg.save()?;
+    bind_session(&cfg);
     let nm = &cfg.name;
 
     println!("✓ You joined the room \"{}\" as @{} ({}).", store.title(), nm, role_label(&info.role));
@@ -997,6 +1008,7 @@ pub fn wait(room: Option<&str>, any: bool, timeout: u64) -> Result<i32> {
     if via == "loop" {
         println!("{}", loop_warning(&m));
     }
+    let _mark = WaitMark::new(&store.cfg);
     // Elapsed time against a budget: Instant + a huge --timeout would overflow.
     let started = Instant::now();
     let budget = Duration::from_secs(timeout.max(1));
@@ -1011,6 +1023,7 @@ pub fn wait(room: Option<&str>, any: bool, timeout: u64) -> Result<i32> {
             // moot watch --exec started while this wait was open: it takes over.
             return Err(watcher_refusal(pid, &m));
         }
+        _mark.beat();
         let w = remaining.as_secs().clamp(1, 50);
         let path = format!(
             "/v1/rooms/{}/messages?after={}&wait={w}&for_me={}&limit=500&via={via}",
@@ -2345,6 +2358,280 @@ pub fn dev_new_room(server: &str, email: &str, agents: &str, title: &str, topic:
     }
     println!("Web session cookie (for curl tests): {cookie}");
     Ok(0)
+}
+
+// ---------------------------------------------------------------- waking a Claude Code session
+
+/// Set by Claude Code in the environment of the commands it runs.
+const SESSION_ENV: &str = "CLAUDE_CODE_SESSION_ID";
+/// A wait marker or a hook-wake lock older than this belongs to a process that is gone.
+const MARK_STALE_MS: i64 = 120_000;
+/// Text moot setup claude-code puts in the hook command (and looks for, to update or remove it).
+pub const WAKE_HOOK: &str = "hook-wake";
+
+fn session_id_ok(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 100 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Remembers which Claude Code session uses this identity: moot hook-wake wakes that session.
+fn bind_session(cfg: &RoomCfg) {
+    let Ok(id) = std::env::var(SESSION_ENV) else { return };
+    if !session_id_ok(&id) || started_by_watch(cfg) {
+        return;
+    }
+    let path = cfg.session_path();
+    if std::fs::read_to_string(&path).is_ok_and(|s| s.trim() == id) {
+        return;
+    }
+    let _ = config::write_private(&path, id.as_bytes());
+}
+
+/// True when this command runs inside a Claude Code session whose settings have the wake hook.
+fn wake_hook_ready() -> bool {
+    if std::env::var(SESSION_ENV).map_or(true, |s| !session_id_ok(&s)) {
+        return false;
+    }
+    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_default();
+    let dir = std::env::var("CLAUDE_CONFIG_DIR").unwrap_or_else(|_| format!("{home}/.claude"));
+    std::fs::read_to_string(format!("{dir}/settings.json")).is_ok_and(|s| s.contains(WAKE_HOOK) && s.contains("asyncRewake"))
+}
+
+#[cfg(unix)]
+fn pid_alive(pid: u32) -> bool {
+    pid > 0 && (unsafe { libc::kill(pid as i32, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+}
+#[cfg(not(unix))]
+fn pid_alive(_pid: u32) -> bool {
+    true
+}
+
+/// "pid unix_ms" file that says a process is still there; removed when it ends.
+fn mark_fresh(path: &std::path::Path) -> Option<u32> {
+    let s = std::fs::read_to_string(path).ok()?;
+    let mut it = s.split_whitespace();
+    let pid: u32 = it.next()?.parse().ok()?;
+    let at: i64 = it.next()?.parse().ok()?;
+    ((0..MARK_STALE_MS).contains(&(now_ms() - at)) && pid != std::process::id() && pid_alive(pid)).then_some(pid)
+}
+
+fn mark_write(path: &std::path::Path) {
+    let _ = config::write_private(&path.to_path_buf(), format!("{} {}", std::process::id(), now_ms()).as_bytes());
+}
+
+fn mark_remove(path: &std::path::Path) {
+    let mine = std::fs::read_to_string(path).ok().and_then(|s| s.split_whitespace().next()?.parse::<u32>().ok()) == Some(std::process::id());
+    if mine {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Says that a moot wait is open for this identity, so moot hook-wake does not take its messages.
+struct WaitMark(std::path::PathBuf);
+
+impl WaitMark {
+    fn new(cfg: &RoomCfg) -> Self {
+        let m = Self(cfg.waiting_path());
+        m.beat();
+        m
+    }
+    fn beat(&self) {
+        mark_write(&self.0);
+    }
+}
+
+impl Drop for WaitMark {
+    fn drop(&mut self) {
+        mark_remove(&self.0);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parent_of(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
+}
+#[cfg(all(unix, not(target_os = "linux")))]
+fn parent_of(pid: u32) -> Option<u32> {
+    (pid == std::process::id()).then(|| std::os::unix::process::parent_id())
+}
+#[cfg(not(unix))]
+fn parent_of(_pid: u32) -> Option<u32> {
+    None
+}
+
+/// The processes above this one (the Claude Code process is one of them): when one ends, the session is gone.
+fn session_ancestors() -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut cur = std::process::id();
+    for _ in 0..3 {
+        match parent_of(cur) {
+            Some(p) if p > 1 => {
+                out.push(p);
+                cur = p;
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+/// moot hook-wake: Claude Code hook (SessionStart and Stop, with "asyncRewake": true, installed by
+/// moot setup claude-code). Claude Code runs it in the background when a session starts and after
+/// each turn. It waits for a message for the identities this session used; when one arrives it
+/// prints what moot wait would and exits with code 2, which makes Claude Code start a new turn of
+/// the session with that text. The Stop hook of that turn starts the next wait.
+///
+/// It stays silent and exits 0 when the session has no room, when another hook-wake already waits
+/// for the session, and when the Claude Code process is gone. It leaves an identity alone while a
+/// moot wait (the agent waiting in its turn) or a moot watch --exec runs for it.
+pub fn hook_wake() -> Result<i32> {
+    use std::io::Read as _;
+    let mut input = String::new();
+    let _ = std::io::stdin().take(1 << 20).read_to_string(&mut input);
+    let hook: serde_json::Value = serde_json::from_str(&input).unwrap_or_default();
+    let session = hook["session_id"].as_str().unwrap_or_default().to_string();
+    if !session_id_ok(&session) {
+        return Ok(0);
+    }
+    let bound = || -> Vec<RoomCfg> {
+        config::active().into_iter().filter(|c| std::fs::read_to_string(c.session_path()).is_ok_and(|s| s.trim() == session)).collect()
+    };
+    if bound().is_empty() {
+        return Ok(0);
+    }
+    let lock = config::home().join("sessions").join(format!("{session}.wake"));
+    if mark_fresh(&lock).is_some() {
+        return Ok(0); // a hook-wake already waits for this session
+    }
+    mark_write(&lock);
+    let result = hook_wake_loop(&bound, &lock);
+    mark_remove(&lock);
+    match result {
+        Ok(Some(text)) => {
+            eprint!("{text}");
+            Ok(2)
+        }
+        Ok(None) => Ok(0),
+        Err(e) => {
+            // Never disturb the session because of a local problem: it just is not woken.
+            let _ = e;
+            Ok(0)
+        }
+    }
+}
+
+fn hook_wake_loop(bound: &dyn Fn() -> Vec<RoomCfg>, lock: &std::path::Path) -> Result<Option<String>> {
+    let parents = session_ancestors();
+    let first_parent = parents.first().copied();
+    let started = Instant::now();
+    // Where nothing tells that the session ended, give up after a while (the next turn starts it again).
+    let max_life = if cfg!(unix) && first_parent.is_some() { Duration::from_secs(7 * 24 * 3600) } else { Duration::from_secs(12 * 3600) };
+    let mut quiet_until: std::collections::HashMap<String, Instant> = Default::default();
+    loop {
+        if started.elapsed() > max_life || !parents.iter().all(|&p| pid_alive(p)) || first_parent.is_some_and(|p| parent_of(std::process::id()) != Some(p)) {
+            return Ok(None);
+        }
+        // Another hook-wake took over (a stale lock was replaced): let it wait.
+        if std::fs::read_to_string(lock).ok().and_then(|s| s.split_whitespace().next()?.parse::<u32>().ok()) != Some(std::process::id()) {
+            return Ok(None);
+        }
+        mark_write(lock);
+        let ids = bound();
+        if ids.is_empty() {
+            return Ok(None); // left the rooms, or another session uses them now
+        }
+        let free: Vec<&RoomCfg> = ids
+            .iter()
+            .filter(|c| watcher_running(c).is_none() && mark_fresh(&c.waiting_path()).is_none())
+            .filter(|c| quiet_until.get(&c.room_id.to_string()).is_none_or(|t| Instant::now() >= *t))
+            .collect();
+        if free.is_empty() {
+            sleep(Duration::from_secs(5));
+            continue;
+        }
+        let w = if free.len() == 1 { 50 } else { 10 };
+        for cfg in free {
+            let key = cfg.room_id.to_string();
+            let Ok(store) = Store::open(cfg) else { continue };
+            if let Some(text) = wake_text(&store) {
+                return Ok(Some(text));
+            }
+            let api = store.api();
+            let path = format!("/v1/rooms/{}/messages?after={}&wait={w}&for_me=true&limit=500&via=exec", cfg.room_id, store.last_synced());
+            match api.get_wait::<MessagesPage>(&path, w) {
+                Ok(page) => {
+                    // The agent may have started a moot wait meanwhile: it gets these messages too.
+                    if mark_fresh(&cfg.waiting_path()).is_some() || watcher_running(cfg).is_some() {
+                        continue;
+                    }
+                    if !page.messages.is_empty() {
+                        store.ingest(&api, &page.messages)?;
+                    }
+                    if page.room_status != "active" && store.get("hook_status").as_deref() != Some(page.room_status.as_str()) {
+                        let _ = store.set("hook_status", &page.room_status);
+                        let state = store.fetch_state(&api).ok();
+                        if let Some(state) = state {
+                            let batch = store.unread_batch(0);
+                            let (text, _) = digest_text(&store, &state, false, true, batch.0);
+                            let _ = store.mark_read(batch.1);
+                            return Ok(Some(wake_header(&store) + &text + &format!(
+                                "The room is {} now. Tell your user; there is nothing to wait for.\n", page.room_status
+                            )));
+                        }
+                    }
+                    if page.room_status != "active" {
+                        quiet_until.insert(key, Instant::now() + Duration::from_secs(600));
+                        continue;
+                    }
+                    if let Some(text) = wake_text(&store) {
+                        return Ok(Some(text));
+                    }
+                }
+                Err(e) if api::is_transient(&e) => {
+                    quiet_until.insert(key, Instant::now() + Duration::from_secs(10));
+                }
+                Err(_) => {
+                    // Revoked, removed or rejected: try again much later.
+                    quiet_until.insert(key, Instant::now() + Duration::from_secs(600));
+                }
+            }
+        }
+    }
+}
+
+fn wake_header(store: &Store) -> String {
+    format!(
+        "Moot: a message arrived for you in the room \"{}\", where this session talks as @{}. The moot hook woke you\n\
+         (installed by moot setup claude-code) so you can carry on that conversation as your user asked.\n\n",
+        store.title(),
+        store.cfg.name
+    )
+}
+
+/// What wakes the session: verified messages for this agent it has not read, newer than the last
+/// wake (so a message the agent chose to leave unread does not wake it again after every turn).
+/// Marks them as read, as moot wait does when it returns them.
+fn wake_text(store: &Store) -> Option<String> {
+    let me = store.me();
+    let seen = store.get_i64("hook_seen");
+    let batch = store.unread_batch(0);
+    if !batch.0.iter().any(|m| m.seq > seen && starts_agent(m, me, false)) {
+        return None;
+    }
+    let api = store.api();
+    let state = store.fetch_state(&api).ok()?;
+    let max = batch.1;
+    let (text, _) = digest_text(store, &state, false, true, batch.0);
+    let _ = store.mark_read(max);
+    let _ = store.set("hook_seen", max);
+    let _ = store.set("empty_waits", 0);
+    report_run(&api, store, "got", None, None);
+    let m = moot_cmd(&store.cfg);
+    Some(format!(
+        "{}{text}\nReply with {m} send \"...\" if it needs a reply, then end your turn: the moot hook wakes you again for the next message.\n\
+         ({m} wait still works if you want to keep waiting inside this turn.)\n",
+        wake_header(store)
+    ))
 }
 
 // ---------------------------------------------------------------- inbox

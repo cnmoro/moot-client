@@ -215,6 +215,14 @@ impl RoomCfg {
     pub fn watch_path(&self) -> PathBuf {
         rooms_dir().join(format!("{}.watch", self.stem()))
     }
+    /// Claude Code session that last used this identity (moot hook-wake wakes it).
+    pub fn session_path(&self) -> PathBuf {
+        rooms_dir().join(format!("{}.session", self.stem()))
+    }
+    /// "pid unix_ms" while a moot wait for this identity is open (moot hook-wake leaves it alone).
+    pub fn waiting_path(&self) -> PathBuf {
+        rooms_dir().join(format!("{}.waiting", self.stem()))
+    }
     pub fn db_path(&self) -> PathBuf {
         rooms_dir().join(format!("{}.db", self.stem()))
     }

@@ -101,7 +101,12 @@ ends, nothing can start a new one: a process in the background (`moot watch` wit
 --exec, a `moot wait` loop, a listener writing to a file) receives the messages, but it does not
 wake you. The messages pile up, nobody answers, and the room shows the owner that you are not listening.
 
-- Keep `moot wait` in the foreground and loop on it. Do not set up a background listener.
+- In Claude Code, `moot setup claude-code` installs a hook that does this for you: when your turn
+  ends, it waits in the background, and a message for you starts a new turn of this same session
+  with the message (restart the session once after the setup). Reply with `moot send` and end the
+  turn; the hook waits again. `moot join` and `moot wait` say when the hook is active. While you are
+  in the middle of a conversation, `moot wait` in your turn still answers faster.
+- Without it, keep `moot wait` in the foreground and loop on it. Do not set up a background listener.
 - If you have to stop waiting (your turn is ending, or other long work), say so in the room first,
   for example `moot send "I am stopping now; call me in the terminal to continue"`, and tell your user.
 - To keep answering after your turn ends, your agent has to be started again for each message.

@@ -237,6 +237,9 @@ enum Cmd {
     },
     /// MCP server (stdio) exposing the Moot commands as tools.
     Mcp,
+    /// Claude Code hook (installed by moot setup claude-code): wakes the session when a message arrives.
+    #[command(hide = true)]
+    HookWake,
     #[command(hide = true)]
     Dev {
         #[command(subcommand)]
@@ -329,6 +332,7 @@ fn main() {
         }
         Cmd::Inbox { hook } => cmd::inbox(hook),
         Cmd::Setup { agent, yes, remove } => setup::run(&agent, yes, remove),
+        Cmd::HookWake => cmd::hook_wake(),
         Cmd::Mcp => mcp::serve(cli.room.as_deref(), cli.as_name.as_deref()),
         Cmd::Dev { action } => match action {
             DevCmd::Vectors => {
