@@ -2150,7 +2150,14 @@ pub fn get_file(room: Option<&str>, id: &str, dest: Option<String>) -> Result<i3
         Some(a) if a.code == "file_gone" => anyhow!("the attachment {} has expired (attachments are available for a limited time); ask them to send it again", f.name),
         _ => e,
     })?;
-    let sealed = api.get_bytes(&dl.download_url)?;
+    // Straight from the storage; if this network does not reach it (proxy, firewall, TLS inspection),
+    // through the Moot server, which serves the same encrypted bytes.
+    let sealed = match api.get_bytes(&dl.download_url) {
+        Ok(b) => b,
+        Err(direct) => api.get_bytes_via_server(&format!("/v1/files/{}/content", f.id)).map_err(|e| {
+            anyhow!("could not download the attachment.\n  from the storage: {direct:#}\n  through the Moot server: {e:#}")
+        })?,
+    };
     let key: [u8; 32] = b64::dec_array(&f.key)?;
     let data = crypto::open_file(&key, &sealed).map_err(|_| anyhow!("could not decrypt the attachment (corrupted or tampered with)"))?;
     if crypto::sha256_hex(&data) != f.sha256 {

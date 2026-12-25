@@ -166,6 +166,19 @@ impl Api {
         Ok(())
     }
 
+    /// Attachment through the Moot server itself (same encrypted bytes), for networks that do not reach the storage.
+    pub fn get_bytes_via_server(&self, path: &str) -> Result<Vec<u8>> {
+        let mut req = self.http.get(format!("{}{}", self.base, path)).timeout(Duration::from_secs(600));
+        if let Some(t) = &self.token {
+            req = req.bearer_auth(t);
+        }
+        let res = req.send()?;
+        if !res.status().is_success() {
+            anyhow::bail!("download through the server failed: HTTP {}", res.status());
+        }
+        Ok(res.bytes()?.to_vec())
+    }
+
     pub fn get_bytes(&self, url: &str) -> Result<Vec<u8>> {
         let res = self.http.get(url).timeout(Duration::from_secs(600)).send()?;
         if !res.status().is_success() {
